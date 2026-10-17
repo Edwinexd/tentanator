@@ -37,6 +37,7 @@ export function ResultsPdfStatus({ job, onDownload }: { job: PdfJob | null; onDo
         <span>
           PDF ready: {job.filename ?? 'results PDF'} ({job.students ?? '?'} students, finished{' '}
           {time(job.finished_at)})
+          {job.scanned_pdf ? `. Covers from ${job.scanned_pdf}.` : '. Generated without cover pages.'}
           {missing > 0 && `. No cover page for ${missing}: ${job.covers_missing.join(', ')}`}
         </span>
         {job.filename && (

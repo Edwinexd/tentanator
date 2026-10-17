@@ -33,17 +33,23 @@ function PdfView() {
   const [scan, setScan] = useState('')
   const [info, setInfo] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [checking, setChecking] = useState(true)
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null)
   const pdf = useResultsPdfJob(name)
-  const busy = pdf.running
+  const busy = pdf.running || checking || uploadStatus !== null
 
   const loadScans = useCallback(
-    () => api.listExamScans(name).then((s) => { setScans(s); return s }).catch(() => [] as ScanMatch[]),
+    () => api.listExamScans(name).then((s) => { setScans(s); return s }),
     [name],
   )
 
   useEffect(() => {
     let active = true
-    api.listExamScans(name).then((s) => { if (active) setScans(s) }).catch(() => {})
+    setChecking(true)
+    api.listExamScans(name)
+      .then((s) => { if (active) setScans(s) })
+      .catch((err: Error) => { if (active) setError(`Could not check scans: ${err.message}`) })
+      .finally(() => { if (active) setChecking(false) })
     return () => { active = false }
   }, [name])
 
@@ -58,11 +64,14 @@ function PdfView() {
     if (!f) return
     setError(null)
     setInfo(null)
+    setUploadStatus(`Uploading ${f.name}…`)
     try {
       const { filename } = await api.uploadScan(f)
+      setUploadStatus(`Uploaded ${filename}. Checking cover barcodes; this can take several minutes…`)
       const refreshed = await loadScans()
       if (refreshed.find((s) => s.filename === filename)?.matches) {
         setScan(filename)
+        setInfo(`${filename} is ready (${refreshed.find((s) => s.filename === filename)?.covers} cover IDs). Select “With cover pages” to generate the results PDF. Matching counts alone do not verify student IDs.`)
       } else {
         const got = refreshed.find((s) => s.filename === filename)?.covers
         setInfo(
@@ -72,6 +81,9 @@ function PdfView() {
       }
     } catch (err) {
       setError((err as Error).message)
+    } finally {
+      setUploadStatus(null)
+      e.target.value = ''
     }
   }
 
@@ -100,7 +112,7 @@ function PdfView() {
         <CardContent className="space-y-4">
           <div className="space-y-2">
             <Label>Scanned exam PDF (optional). When set, prepends cover pages matched by barcode.</Label>
-            <Select value={scan} onValueChange={setScan} disabled={eligible.length === 0}>
+            <Select value={scan} onValueChange={setScan} disabled={busy || eligible.length === 0}>
               <SelectTrigger>
                 <SelectValue placeholder="No scan selected" />
               </SelectTrigger>
@@ -112,7 +124,11 @@ function PdfView() {
                 ))}
               </SelectContent>
             </Select>
-            {eligible.length === 0 ? (
+            {checking ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                Checking scan cover barcodes; this can take several minutes…
+              </p>
+            ) : eligible.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 No scan matches this exam
                 {needed !== undefined
@@ -137,14 +153,16 @@ function PdfView() {
               type="file"
               accept=".pdf"
               onChange={onUpload}
+              disabled={busy}
               className="text-sm file:mr-2 file:rounded file:border-0 file:bg-primary file:px-3 file:py-1 file:text-xs file:text-primary-foreground"
             />
           </div>
+          {uploadStatus && <p role="status" className="text-sm">{uploadStatus}</p>}
         </CardContent>
         <CardFooter className="flex-wrap gap-2">
           <Button disabled={busy} onClick={() => generate(false)}>
             <FileText className="mr-1 h-4 w-4" />
-            {busy ? 'Generating…' : 'Generate PDF'}
+            {pdf.running ? 'Generating…' : 'Generate PDF without covers'}
           </Button>
           <Button
             disabled={busy || !scan}
@@ -152,7 +170,7 @@ function PdfView() {
             variant="secondary"
           >
             <Scan className="mr-1 h-4 w-4" />
-            {busy ? 'Generating…' : 'With cover pages'}
+            {pdf.running ? 'Generating…' : 'With cover pages'}
           </Button>
         </CardFooter>
       </Card>

@@ -39,6 +39,7 @@ from textual.widgets import (
     TextArea,
 )
 from textual.widgets.selection_list import Selection
+from textual.widgets.select import InvalidSelectValueError
 
 from api import APIError, TentanatorAPI
 
@@ -1841,6 +1842,9 @@ def pdf_job_text(job: Optional[Dict[str, Any]]) -> str:
         return f"[red]Failed: {escape(str(job.get('error')))}[/red]"
     text = (f"[green]PDF ready: {escape(str(job.get('filename')))}[/green] "
             f"({job.get('students', '?')} students)")
+    scan = job.get("scanned_pdf")
+    text += (f". Covers from {escape(str(scan))}." if scan
+             else ". Generated without cover pages.")
     missing = job.get("covers_missing") or []
     if missing:
         text += f"\n[dim]No cover page for {len(missing)}: {escape(', '.join(missing))}[/dim]"
@@ -1883,9 +1887,13 @@ class PdfScreen(TentanatorScreen):
         await self._load_scans()
 
     async def _load_scans(self) -> None:
+        self.query_one("#scaninfo", Static).update(
+            "Checking scan cover barcodes; this can take several minutes…"
+        )
         try:
             scans = await self.api.list_exam_scans(self.exam_name)
         except APIError as exc:
+            self.query_one("#scaninfo", Static).update("Could not check scans. Try again.")
             self.notify(str(exc), severity="error", timeout=8)
             return
         eligible = [s for s in scans if s.get("matches")]
@@ -1896,6 +1904,7 @@ class PdfScreen(TentanatorScreen):
         )
         if eligible:
             info = f"{len(eligible)} eligible scan(s)."
+            info += " Matching counts alone do not verify student IDs."
             if hidden:
                 info += f" {hidden} hidden (front-page count != {needed} students)."
         else:
@@ -1907,7 +1916,23 @@ class PdfScreen(TentanatorScreen):
     @on(Button.Pressed, "#uploadscan")
     def _upload(self) -> None:
         self.app.push_screen(
-            FilePickerScreen("scans"), lambda _r: self.run_worker(self._load_scans())
+            FilePickerScreen("scans"), self._scan_uploaded
+        )
+
+    def _scan_uploaded(self, filename: Optional[str]) -> None:
+        if filename:
+            self.run_worker(self._check_uploaded_scan(filename))
+
+    async def _check_uploaded_scan(self, filename: str) -> None:
+        await self._load_scans()
+        select = self.query_one("#scan", Select)
+        try:
+            select.value = filename
+        except InvalidSelectValueError:
+            return
+        self.notify(
+            f"{filename} ready. Choose With cover pages to generate the results PDF.",
+            timeout=10,
         )
 
     @on(Button.Pressed, "#gen")
