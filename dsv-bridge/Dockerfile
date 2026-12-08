@@ -7,11 +7,16 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY requirements.txt ./
-# dsv-wrapper (iExam + Daisy exam transfers) comes from its repository.
-ARG DSV_WRAPPER_REF=master
-RUN pip install --no-cache-dir -r requirements.txt \
- && pip install --no-cache-dir \
-      "dsv-wrapper @ git+https://github.com/Edwinexd/dsv-wrapper@${DSV_WRAPPER_REF}"
+RUN pip install --no-cache-dir -r requirements.txt
+
+# dsv-wrapper (iExam + Daisy exam transfers) at the latest commit of its
+# default branch on GitHub. ADD re-downloads that commit on every build: while
+# it is unchanged the install below stays cached; a new commit busts the cache.
+# The exact commit read from it is installed, so the image always matches it.
+ADD https://api.github.com/repos/Edwinexd/dsv-wrapper/commits/HEAD /tmp/dsv-wrapper-head.json
+RUN sha=$(python -c "import json; print(json.load(open('/tmp/dsv-wrapper-head.json'))['sha'])") \
+ && pip install --no-cache-dir "dsv-wrapper @ git+https://github.com/Edwinexd/dsv-wrapper@${sha}" \
+ && echo "$sha" > /app/dsv-wrapper.sha
 COPY server.py ./
 
 # uid 1000 matches the host owner of the bind-mounted data dir, so fetched
