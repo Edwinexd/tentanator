@@ -23,6 +23,7 @@ services:
       TENTANATOR_DATA_DIR: /workspace
       TENTANATOR_BIND: 0.0.0.0:8787
       RENDERER_URL: http://renderer:8000
+      DSV_BRIDGE_URL: http://dsv-bridge:8010
     volumes:
       - .:/workspace
     restart: unless-stopped
@@ -38,6 +39,22 @@ services:
       - .:/workspace
     depends_on:
       - backend
+    restart: unless-stopped
+
+  # iExam/Daisy transfers (read-only) via dsv-wrapper. The only service given
+  # SU credentials: SU_USERNAME/SU_PASSWORD from DSV_ENV_FILE (default .env.dsv;
+  # e.g. DSV_ENV_FILE=../dsv-wrapper/.env). Without them the integration
+  # reports "not configured" and everything else works as before.
+  dsv-bridge:
+    build: ./dsv-bridge
+    image: tentanator-dsv-bridge
+    env_file:
+      - path: ${DSV_ENV_FILE:-.env.dsv}
+        required: false
+    environment:
+      TENTANATOR_DATA_DIR: /workspace
+    volumes:
+      - .:/workspace
     restart: unless-stopped
 
   web:

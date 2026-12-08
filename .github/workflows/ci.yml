@@ -63,8 +63,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: byte-compile tui + renderer
-        run: python -m py_compile tui/*.py results-renderer/*.py
+      - name: byte-compile tui + renderer + dsv-bridge
+        run: python -m py_compile tui/*.py results-renderer/*.py dsv-bridge/*.py
       - name: API contract parity (backend <-> tui <-> web)
         run: python scripts/check_api_parity.py
 
@@ -81,6 +81,7 @@ jobs:
           - { service: web, context: ./web, build-contexts: backend=./backend }
           - { service: tui, context: ./tui }
           - { service: results-renderer, context: ./results-renderer }
+          - { service: dsv-bridge, context: ./dsv-bridge }
     steps:
       - uses: actions/checkout@v4
 

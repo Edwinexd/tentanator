@@ -91,6 +91,183 @@ pub fn list_pdf_files(config: &Config) -> Vec<String> {
     out
 }
 
+/// Locate a scanned PDF by bare file name, in the same places
+/// `list_pdf_files` lists (and the renderer resolves): `scans/`, then `exams/`.
+pub fn resolve_scan_path(config: &Config, name: &str) -> Option<PathBuf> {
+    let fname = std::path::Path::new(name).file_name()?.to_str()?;
+    if !fname.to_lowercase().ends_with(".pdf") {
+        return None;
+    }
+    [config.data_dir.join("scans"), config.exams_dir()]
+        .into_iter()
+        .map(|d| d.join(fname))
+        .find(|p| p.is_file())
+}
+
+/// The front-page scan linked to an exam, if any.
+pub async fn get_cover_scan(conn: &Connection, exam: &str) -> AppResult<Option<String>> {
+    let row = query_one(conn, "SELECT scanned_pdf FROM cover_scans WHERE exam = ?", (exam,)).await?;
+    let Some(r) = row else { return Ok(None) };
+    Ok(opt(r.get::<String>(0)?))
+}
+
+/// Link (or with `None`, unlink) an exam's front-page scan.
+pub async fn set_cover_scan(conn: &Connection, exam: &str, scan: Option<&str>) -> AppResult<()> {
+    conn.execute("DELETE FROM cover_scans WHERE exam = ?", (exam,)).await?;
+    if let Some(s) = scan {
+        conn.execute(
+            "INSERT INTO cover_scans (exam, scanned_pdf) VALUES (?, ?)",
+            (exam, s),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The Daisy sitting linked to an exam, if any.
+pub async fn get_daisy_link(
+    conn: &Connection,
+    exam: &str,
+) -> AppResult<Option<crate::dsv::DaisyLink>> {
+    let row = query_one(
+        conn,
+        "SELECT momenttillf_id, examtillf_id, iexam_course_id FROM daisy_links WHERE exam = ?",
+        (exam,),
+    )
+    .await?;
+    let Some(r) = row else { return Ok(None) };
+    let id = |v: i64| u32::try_from(v).unwrap_or(0);
+    let iexam = id(r.get(2)?);
+    Ok(Some(crate::dsv::DaisyLink {
+        momenttillf_id: id(r.get(0)?),
+        examtillf_id: id(r.get(1)?),
+        iexam_course_id: (iexam > 0).then_some(iexam),
+    }))
+}
+
+/// Link (or with `None`, unlink) an exam's Daisy sitting.
+/// iExam point cells as last read, keyed by (output column, row id).
+pub async fn get_iexam_reads(
+    conn: &Connection,
+    exam: &str,
+) -> AppResult<HashMap<(String, String), String>> {
+    let mut rows = conn
+        .query("SELECT output_col, row_id, value FROM iexam_reads WHERE exam = ?", (exam,))
+        .await?;
+    let mut out = HashMap::new();
+    while let Some(r) = rows.next().await? {
+        out.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+    }
+    Ok(out)
+}
+
+pub async fn set_iexam_read(
+    conn: &Connection,
+    exam: &str,
+    col: &str,
+    row_id: &str,
+    value: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO iexam_reads (exam, output_col, row_id, value) VALUES (?, ?, ?, ?)",
+        (exam, col, row_id, value),
+    )
+    .await?;
+    Ok(())
+}
+
+/// When points were last pulled from iExam.
+pub async fn get_iexam_pull(conn: &Connection, exam: &str) -> AppResult<Option<String>> {
+    let row = query_one(conn, "SELECT at FROM iexam_pulls WHERE exam = ?", (exam,)).await?;
+    let Some(r) = row else { return Ok(None) };
+    Ok(Some(r.get(0)?))
+}
+
+pub async fn set_iexam_pull(conn: &Connection, exam: &str, at: &str) -> AppResult<()> {
+    conn.execute("INSERT OR REPLACE INTO iexam_pulls (exam, at) VALUES (?, ?)", (exam, at))
+        .await?;
+    Ok(())
+}
+
+/// Record an attempted Daisy submission.
+pub async fn log_daisy_submission(
+    conn: &Connection,
+    exam: &str,
+    sub: &crate::dsv::DaisySubmission,
+) -> AppResult<()> {
+    let name = |v: serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    conn.execute(
+        "INSERT INTO daisy_submissions \
+         (exam, at, action, examtillf_id, mode, students, file, status_code, error) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            exam,
+            sub.at.as_str(),
+            name(serde_json::to_value(sub.action)?),
+            i64::from(sub.examtillf_id),
+            sub.mode.map(|m| serde_json::to_value(m).map(name)).transpose()?.unwrap_or_default(),
+            i64::from(sub.students),
+            sub.file.as_str(),
+            i64::from(sub.status_code.unwrap_or(0)),
+            sub.error.clone().unwrap_or_default(),
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// An exam's Daisy submissions, newest first.
+pub async fn list_daisy_submissions(
+    conn: &Connection,
+    exam: &str,
+) -> AppResult<Vec<crate::dsv::DaisySubmission>> {
+    let mut rows = conn
+        .query(
+            "SELECT at, action, examtillf_id, mode, students, file, status_code, error \
+             FROM daisy_submissions WHERE exam = ? ORDER BY id DESC",
+            (exam,),
+        )
+        .await?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next().await? {
+        let text = |v: String| serde_json::Value::String(v);
+        let status = r.get::<i64>(6)?;
+        out.push(crate::dsv::DaisySubmission {
+            at: r.get(0)?,
+            action: serde_json::from_value(text(r.get(1)?))?,
+            examtillf_id: u32::try_from(r.get::<i64>(2)?).unwrap_or(0),
+            mode: opt(r.get::<String>(3)?).map(|m| serde_json::from_value(text(m))).transpose()?,
+            students: u32::try_from(r.get::<i64>(4)?).unwrap_or(0),
+            file: r.get(5)?,
+            status_code: u16::try_from(status).ok().filter(|c| *c > 0),
+            error: opt(r.get::<String>(7)?),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn set_daisy_link(
+    conn: &Connection,
+    exam: &str,
+    link: Option<&crate::dsv::DaisyLink>,
+) -> AppResult<()> {
+    conn.execute("DELETE FROM daisy_links WHERE exam = ?", (exam,)).await?;
+    if let Some(l) = link {
+        conn.execute(
+            "INSERT INTO daisy_links (exam, momenttillf_id, examtillf_id, iexam_course_id) \
+             VALUES (?, ?, ?, ?)",
+            (
+                exam,
+                i64::from(l.momenttillf_id),
+                i64::from(l.examtillf_id),
+                i64::from(l.iexam_course_id.unwrap_or(0)),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub fn resolve_exam_path(config: &Config, exam_file: &str) -> Option<PathBuf> {
     // Reduce to a bare filename. Exam files live flat in exams_dir, so a crafted
     // path segment (e.g. `..%2f..%2fetc%2fpasswd`, which Axum percent-decodes into
@@ -701,6 +878,10 @@ pub async fn delete_exam(conn: &Connection, name: &str) -> AppResult<bool> {
         "DELETE FROM grade_conflicts WHERE exam = ?",
         "DELETE FROM questions WHERE exam = ?",
         "DELETE FROM sessions WHERE exam = ?",
+        "DELETE FROM cover_scans WHERE exam = ?",
+        "DELETE FROM daisy_links WHERE exam = ?",
+        "DELETE FROM iexam_reads WHERE exam = ?",
+        "DELETE FROM iexam_pulls WHERE exam = ?",
         "DELETE FROM exams WHERE name = ?",
     ] {
         conn.execute(sql, (name,)).await?;
@@ -1594,6 +1775,16 @@ fn format_total(total: f64) -> String {
     }
 }
 
+/// Rows of the Daisy grade import (id + final grade), sorted by id.
+pub fn daisy_rows(results: &[crate::scheme::StudentResult]) -> Vec<crate::dsv::DaisyGradeRow> {
+    let mut rows: Vec<crate::dsv::DaisyGradeRow> = results
+        .iter()
+        .map(|r| crate::dsv::DaisyGradeRow { id: r.id.clone(), grade: r.grade.clone() })
+        .collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows
+}
+
 /// Daisy grade-import sheet: no header, column A = id, column B = final grade,
 /// one row per student sorted by id (matches SU's Daisy import format).
 pub fn build_daisy_xlsx(
@@ -1603,17 +1794,14 @@ pub fn build_daisy_xlsx(
     use rust_xlsxwriter::Workbook;
     let filename = format!("{}_daisy_import.xlsx", exam_file_stem(exam));
 
-    let mut sorted: Vec<&crate::scheme::StudentResult> = results.iter().collect();
-    sorted.sort_by(|a, b| a.id.cmp(&b.id));
-
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
-    for (r, sr) in sorted.iter().enumerate() {
+    for (r, row) in daisy_rows(results).iter().enumerate() {
         sheet
-            .write_string(r as u32, 0, &sr.id)
+            .write_string(r as u32, 0, &row.id)
             .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?;
         sheet
-            .write_string(r as u32, 1, &sr.grade)
+            .write_string(r as u32, 1, &row.grade)
             .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?;
     }
     let bytes = workbook

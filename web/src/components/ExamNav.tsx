@@ -1,7 +1,9 @@
 import { Link } from '@tanstack/react-router'
 import { Button } from '#/components/ui/button'
+import { CoverScanStatus } from '#/components/CoverScanStatus'
+import { useCoverStatus } from '#/hooks/use-cover-status'
 
-export type Tab = 'grade' | 'import' | 'scheme' | 'results' | 'review' | 'table' | 'pdf'
+export type Tab = 'grade' | 'import' | 'scheme' | 'results' | 'review' | 'table' | 'pdf' | 'integration'
 
 const tabs: { id: Tab; label: string; to: string }[] = [
   { id: 'grade', label: 'Grade', to: '/exam/$name' },
@@ -11,9 +13,27 @@ const tabs: { id: Tab; label: string; to: string }[] = [
   { id: 'review', label: 'Second pass', to: '/exam/$name/review' },
   { id: 'table', label: 'Table', to: '/exam/$name/table' },
   { id: 'pdf', label: 'PDF', to: '/exam/$name/pdf' },
+  { id: 'integration', label: 'Integration', to: '/exam/$name/integration' },
 ]
 
 export function ExamNav({ name, active }: { name: string; active: Tab }) {
+  return (
+    <>
+      <ExamTabs name={name} active={active} />
+      {/* The PDF and Integration tabs show the full front-page controls instead. */}
+      {active !== 'pdf' && active !== 'integration' && <CoverReminder name={name} />}
+    </>
+  )
+}
+
+/** Persistent reminder until the exam's front-page scan validates. */
+function CoverReminder({ name }: { name: string }) {
+  const { status } = useCoverStatus(name)
+  if (!status || status.state === 'ready') return null
+  return <CoverScanStatus name={name} status={status} />
+}
+
+function ExamTabs({ name, active }: { name: string; active: Tab }) {
   return (
     <div className="space-y-2 border-b pb-2">
       <div className="flex items-center justify-between gap-2">

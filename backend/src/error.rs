@@ -11,8 +11,14 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     BadRequest(String),
+    /// The request clashes with the current state (e.g. a refused submission).
+    #[error("{0}")]
+    Conflict(String),
     #[error("upstream LLM error: {0}")]
     Upstream(String),
+    /// The dsv-bridge (iExam/Daisy) is disabled, unreachable or failed.
+    #[error("iExam/Daisy integration: {0}")]
+    Bridge(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -30,7 +36,8 @@ impl AppError {
         match self {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::Upstream(_) | AppError::Bridge(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

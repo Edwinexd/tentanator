@@ -30,6 +30,69 @@ pub async fn init_schema(conn: &turso::Connection) -> turso::Result<()> {
     )
     .await?;
 
+    // The Daisy front-page scan linked to an exam (validated against its
+    // roster). A separate table so existing databases need no migration.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS cover_scans (
+            exam TEXT PRIMARY KEY,
+            scanned_pdf TEXT NOT NULL
+        )",
+        (),
+    )
+    .await?;
+
+    // iExam's point cells as last read (the base of the three-way merge when
+    // pulling points graded in iExam; "" = no points yet, i.e. needs grading).
+    // A cell never stored is still as in the exam's original sheet.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS iexam_reads (
+            exam TEXT NOT NULL,
+            output_col TEXT NOT NULL,
+            row_id TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (exam, output_col, row_id)
+        )",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS iexam_pulls (exam TEXT PRIMARY KEY, at TEXT NOT NULL)",
+        (),
+    )
+    .await?;
+
+    // Every attempted Daisy submission (audit log; kept when an exam is
+    // deleted). action/mode hold the serde names of DaisyAction/GradeImportMode.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS daisy_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            exam TEXT NOT NULL,
+            at TEXT NOT NULL,
+            action TEXT NOT NULL,
+            examtillf_id INTEGER NOT NULL,
+            mode TEXT NOT NULL DEFAULT '',
+            students INTEGER NOT NULL,
+            file TEXT NOT NULL,
+            status_code INTEGER NOT NULL DEFAULT 0,
+            error TEXT NOT NULL DEFAULT ''
+        )",
+        (),
+    )
+    .await?;
+
+    // The Daisy examination sitting an exam belongs to (iExam/Daisy
+    // integration). iexam_course_id 0 = the sitting has no iExam course.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS daisy_links (
+            exam TEXT PRIMARY KEY,
+            momenttillf_id INTEGER NOT NULL,
+            examtillf_id INTEGER NOT NULL,
+            iexam_course_id INTEGER NOT NULL DEFAULT 0
+        )",
+        (),
+    )
+    .await?;
+
     // Lightweight named grading sessions, children of an exam.
     conn.execute(
         "CREATE TABLE IF NOT EXISTS sessions (

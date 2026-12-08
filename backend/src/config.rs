@@ -19,6 +19,8 @@ pub struct Config {
     pub bind_addr: String,
     /// Base URL of the results-PDF renderer service (empty = disabled).
     pub renderer_url: String,
+    /// Base URL of the dsv-bridge (iExam/Daisy transfers; empty = disabled).
+    pub dsv_bridge_url: String,
 }
 
 impl Config {
@@ -52,6 +54,7 @@ impl Config {
             bind_addr: std::env::var("TENTANATOR_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8787".to_string()),
             renderer_url: std::env::var("RENDERER_URL").unwrap_or_default(),
+            dsv_bridge_url: std::env::var("DSV_BRIDGE_URL").unwrap_or_default(),
         })
     }
 

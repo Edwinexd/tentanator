@@ -20,6 +20,7 @@ import { Route as ExamNameSchemeRouteImport } from './routes/exam.$name.scheme'
 import { Route as ExamNameReviewRouteImport } from './routes/exam.$name.review'
 import { Route as ExamNameResultsRouteImport } from './routes/exam.$name.results'
 import { Route as ExamNamePdfRouteImport } from './routes/exam.$name.pdf'
+import { Route as ExamNameIntegrationRouteImport } from './routes/exam.$name.integration'
 import { Route as ExamNameImportRouteImport } from './routes/exam.$name.import'
 
 const NewRoute = NewRouteImport.update({
@@ -77,6 +78,11 @@ const ExamNamePdfRoute = ExamNamePdfRouteImport.update({
   path: '/pdf',
   getParentRoute: () => ExamNameRoute,
 } as any)
+const ExamNameIntegrationRoute = ExamNameIntegrationRouteImport.update({
+  id: '/integration',
+  path: '/integration',
+  getParentRoute: () => ExamNameRoute,
+} as any)
 const ExamNameImportRoute = ExamNameImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -90,6 +96,7 @@ export interface FileRoutesByFullPath {
   '/new': typeof NewRoute
   '/exam/$name': typeof ExamNameRouteWithChildren
   '/exam/$name/import': typeof ExamNameImportRoute
+  '/exam/$name/integration': typeof ExamNameIntegrationRoute
   '/exam/$name/pdf': typeof ExamNamePdfRoute
   '/exam/$name/results': typeof ExamNameResultsRoute
   '/exam/$name/review': typeof ExamNameReviewRoute
@@ -103,6 +110,7 @@ export interface FileRoutesByTo {
   '/global-bank': typeof GlobalBankRoute
   '/new': typeof NewRoute
   '/exam/$name/import': typeof ExamNameImportRoute
+  '/exam/$name/integration': typeof ExamNameIntegrationRoute
   '/exam/$name/pdf': typeof ExamNamePdfRoute
   '/exam/$name/results': typeof ExamNameResultsRoute
   '/exam/$name/review': typeof ExamNameReviewRoute
@@ -118,6 +126,7 @@ export interface FileRoutesById {
   '/new': typeof NewRoute
   '/exam/$name': typeof ExamNameRouteWithChildren
   '/exam/$name/import': typeof ExamNameImportRoute
+  '/exam/$name/integration': typeof ExamNameIntegrationRoute
   '/exam/$name/pdf': typeof ExamNamePdfRoute
   '/exam/$name/results': typeof ExamNameResultsRoute
   '/exam/$name/review': typeof ExamNameReviewRoute
@@ -134,6 +143,7 @@ export interface FileRouteTypes {
     | '/new'
     | '/exam/$name'
     | '/exam/$name/import'
+    | '/exam/$name/integration'
     | '/exam/$name/pdf'
     | '/exam/$name/results'
     | '/exam/$name/review'
@@ -147,6 +157,7 @@ export interface FileRouteTypes {
     | '/global-bank'
     | '/new'
     | '/exam/$name/import'
+    | '/exam/$name/integration'
     | '/exam/$name/pdf'
     | '/exam/$name/results'
     | '/exam/$name/review'
@@ -161,6 +172,7 @@ export interface FileRouteTypes {
     | '/new'
     | '/exam/$name'
     | '/exam/$name/import'
+    | '/exam/$name/integration'
     | '/exam/$name/pdf'
     | '/exam/$name/results'
     | '/exam/$name/review'
@@ -256,6 +268,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ExamNamePdfRouteImport
       parentRoute: typeof ExamNameRoute
     }
+    '/exam/$name/integration': {
+      id: '/exam/$name/integration'
+      path: '/integration'
+      fullPath: '/exam/$name/integration'
+      preLoaderRoute: typeof ExamNameIntegrationRouteImport
+      parentRoute: typeof ExamNameRoute
+    }
     '/exam/$name/import': {
       id: '/exam/$name/import'
       path: '/import'
@@ -268,6 +287,7 @@ declare module '@tanstack/react-router' {
 
 interface ExamNameRouteChildren {
   ExamNameImportRoute: typeof ExamNameImportRoute
+  ExamNameIntegrationRoute: typeof ExamNameIntegrationRoute
   ExamNamePdfRoute: typeof ExamNamePdfRoute
   ExamNameResultsRoute: typeof ExamNameResultsRoute
   ExamNameReviewRoute: typeof ExamNameReviewRoute
@@ -278,6 +298,7 @@ interface ExamNameRouteChildren {
 
 const ExamNameRouteChildren: ExamNameRouteChildren = {
   ExamNameImportRoute: ExamNameImportRoute,
+  ExamNameIntegrationRoute: ExamNameIntegrationRoute,
   ExamNamePdfRoute: ExamNamePdfRoute,
   ExamNameResultsRoute: ExamNameResultsRoute,
   ExamNameReviewRoute: ExamNameReviewRoute,

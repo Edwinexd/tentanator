@@ -1,9 +1,11 @@
 //! Tentanator backend: the grading model exposed as an Axum HTTP API.
 
 mod config;
+mod covers;
 mod db;
 mod detect;
 mod domain;
+mod dsv;
 mod error;
 mod global_bank;
 mod grade;
@@ -33,6 +35,9 @@ pub struct AppState {
     pub db: Arc<turso::Database>,
     pub conn: Arc<tokio::sync::Mutex<turso::Connection>>,
     pub pdf_jobs: pdf_jobs::PdfJobs,
+    pub cover_checks: covers::CoverChecks,
+    /// Held while a Daisy submission runs, so two can never overlap.
+    pub daisy_submit: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -84,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
         db: Arc::new(database),
         conn: Arc::new(tokio::sync::Mutex::new(conn)),
         pdf_jobs: Arc::default(),
+        cover_checks: Arc::default(),
+        daisy_submit: Arc::default(),
     };
 
     let app = routes::router(state);

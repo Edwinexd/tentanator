@@ -20,6 +20,7 @@ from rich.markup import escape
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widgets import (
@@ -395,6 +396,125 @@ class WorkspaceImportScreen(TentanatorScreen):
         self.dismiss(None)
 
 
+def sitting_label(s: Dict[str, Any]) -> str:
+    """One-line label for a Daisy sitting (``DaisySitting``)."""
+    return f"{s.get('title') or s.get('examination') or '?'} (Daisy {s.get('examtillf_id')})"
+
+
+def dsv_problem(status: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Why the iExam/Daisy integration can't be used (``DsvStatus``), or None."""
+    if not status:
+        return None
+    if not status.get("enabled"):
+        return "The iExam/Daisy integration is not enabled (DSV_BRIDGE_URL is not set)."
+    if not status.get("reachable"):
+        return f"The iExam/Daisy bridge is unreachable: {status.get('error') or 'unknown error'}"
+    if not status.get("configured"):
+        return "The iExam/Daisy bridge has no SU credentials configured."
+    return None
+
+
+class SittingPicker(Vertical):
+    """Pick a Daisy course offering (search by course code; current semester
+    unless one is given), then one of its iExam sittings (tillfällen).
+    Posts ``Picked`` with the course and sitting chosen so far."""
+
+    DEFAULT_CSS = """
+    SittingPicker { height: auto; }
+    SittingPicker Horizontal { height: auto; }
+    SittingPicker #sp-code { width: 24; }
+    SittingPicker #sp-semester { width: 22; }
+    """
+
+    class Picked(Message):
+        """The course/sitting choice changed (``sitting`` None: none chosen yet)."""
+
+        def __init__(self, course: Optional[Dict[str, Any]],
+                     sitting: Optional[Dict[str, Any]]) -> None:
+            super().__init__()
+            self.course = course
+            self.sitting = sitting
+
+    def __init__(self, code: str = "", **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.code = code
+        self.courses: List[Dict[str, Any]] = []
+        self.course: Optional[Dict[str, Any]] = None
+        self.sittings: List[Dict[str, Any]] = []
+
+    @property
+    def api(self) -> TentanatorAPI:
+        return self.app.api  # type: ignore[attr-defined,no-any-return]
+
+    def compose(self) -> ComposeResult:
+        with Horizontal():
+            yield Input(value=self.code, placeholder="course code, e.g. IDSV", id="sp-code")
+            yield Input(placeholder="semester (current)", id="sp-semester")
+            yield Button("Find in Daisy", id="sp-find")
+        yield Select([], id="sp-course", prompt="Course offering")
+        yield Select([], id="sp-sitting", prompt="Sitting (tillfälle)")
+
+    def set_code(self, code: str) -> None:
+        """Prefill the course code (e.g. the exam's course)."""
+        self.query_one("#sp-code", Input).value = code
+
+    @on(Button.Pressed, "#sp-find")
+    @on(Input.Submitted, "#sp-code, #sp-semester")
+    async def _find(self, event: Message) -> None:
+        event.stop()
+        code = self.query_one("#sp-code", Input).value.strip()
+        if not code:
+            self.notify("Enter the course code", severity="warning")
+            return
+        self._set_course(None)
+        semester = self.query_one("#sp-semester", Input).value.strip() or None
+        try:
+            self.courses = await self.api.dsv_courses(code, semester)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=10)
+            return
+        select = self.query_one("#sp-course", Select)
+        select.set_options([(f"{c['code']} {c['name']} ({c['semester']})",
+                             str(c["momenttillf_id"])) for c in self.courses])
+        if not self.courses:
+            self.notify("No course offering with that code in that semester", severity="warning")
+        elif len(self.courses) == 1:
+            select.value = str(self.courses[0]["momenttillf_id"])  # loads its sittings
+
+    def _set_course(self, course: Optional[Dict[str, Any]]) -> None:
+        self.course = course
+        self.sittings = []
+        self.query_one("#sp-sitting", Select).set_options([])
+        self.post_message(self.Picked(course, None))
+
+    @on(Select.Changed, "#sp-course")
+    async def _course_chosen(self, event: Select.Changed) -> None:
+        event.stop()
+        course = next((c for c in self.courses
+                       if str(c["momenttillf_id"]) == str(event.value)), None)
+        self._set_course(course)
+        if not course:
+            return
+        try:
+            sittings = await self.api.dsv_sittings(int(course["momenttillf_id"]))
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=10)
+            return
+        # Only sittings held in iExam can be fetched and graded here.
+        self.sittings = [s for s in sittings if s.get("iexam_course_id")]
+        self.query_one("#sp-sitting", Select).set_options(
+            [(sitting_label(s), str(s["examtillf_id"])) for s in self.sittings])
+        if not self.sittings:
+            self.notify("That course offering has no iExam sittings", severity="warning")
+
+    @on(Select.Changed, "#sp-sitting")
+    def _sitting_chosen(self, event: Select.Changed) -> None:
+        event.stop()
+        chosen = next((s for s in self.sittings if str(s["examtillf_id"]) == str(event.value)),
+                      None)
+        self.post_message(self.Picked(self.course, chosen))
+
+
 class CombineMoodleScreen(TentanatorScreen):
     """Combine two raw Moodle exports (grades + responses) into one exam file.
 
@@ -465,6 +585,9 @@ class CombineMoodleScreen(TentanatorScreen):
             self.query_one("#cmstatus", Static).update("")
             self.notify(str(exc), severity="error", timeout=8)
             return
+        self._show_combined(result)
+
+    def _show_combined(self, result: Dict[str, Any]) -> None:
         dropped = result.get("dropped_columns", [])
         dropped_str = ", ".join(dropped) if dropped else "none"
         self.query_one("#cmstatus", Static).update(
@@ -630,11 +753,22 @@ class NewExamScreen(TentanatorScreen):
     def __init__(self) -> None:
         super().__init__()
         self._columns: List[str] = []
+        self.picked: Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]] = (None, None)
+        self.quizzes: List[Dict[str, Any]] = []
+        # The sheet fetched from iExam (IExamFetch); its Daisy link is stored
+        # only while that sheet is still the selected file.
+        self.fetched: Optional[Dict[str, Any]] = None
 
     def compose(self) -> ComposeResult:
         yield Header()
         with VerticalScroll():
             yield Label("New exam", id="title")
+            yield Label("From Daisy & iExam", classes="section")
+            yield Static("", id="ne-dsv")
+            yield SittingPicker()
+            yield Select([], id="ne-quiz", prompt="iExam quiz")
+            yield Button("Fetch from iExam", id="ne-fetch", variant="primary")
+            yield Static("", id="ne-fetched")
             yield Label("Exam file:")
             yield Select([], id="examfile", prompt="Select an exam file")
             yield Static("", id="detectinfo")
@@ -657,10 +791,71 @@ class NewExamScreen(TentanatorScreen):
     async def on_mount(self) -> None:
         try:
             files = await self.api.list_exam_files()
+            problem = dsv_problem(await self.api.dsv_status())
         except APIError as exc:
             self.notify(str(exc), severity="error", timeout=8)
             return
         self.query_one("#examfile", Select).set_options([(e, e) for e in files])
+        self.query_one("#ne-dsv", Static).update(f"[dim]{escape(problem)}[/dim]" if problem else
+                                                 "[dim]Choose the course and the sitting: its "
+                                                 "iExam quiz is downloaded and combined, and the "
+                                                 "exam is linked to the sitting in Daisy.[/dim]")
+        for wid in ("SittingPicker", "#ne-quiz", "#ne-fetch"):
+            self.query_one(wid).display = problem is None
+
+    async def on_sitting_picker_picked(self, event: SittingPicker.Picked) -> None:
+        self.picked = (event.course, event.sitting)
+        self.quizzes = []
+        quiz = self.query_one("#ne-quiz", Select)
+        quiz.set_options([])
+        iexam = (event.sitting or {}).get("iexam_course_id")
+        if not iexam:
+            return
+        try:
+            self.quizzes = await self.api.iexam_quizzes(int(iexam))
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=10)
+            return
+        quiz.set_options([(q["name"], str(q["cmid"])) for q in self.quizzes])
+        if len(self.quizzes) == 1:
+            quiz.value = str(self.quizzes[0]["cmid"])
+        elif not self.quizzes:
+            self.notify("That iExam course has no quiz", severity="warning")
+
+    @on(Button.Pressed, "#ne-fetch")
+    def _fetch(self) -> None:
+        course, sitting = self.picked
+        cmid = self.query_one("#ne-quiz", Select).value
+        if not course or not sitting or cmid is Select.BLANK:
+            self.notify("Choose the course, the sitting and the quiz first", severity="warning")
+            return
+        self.query_one("#ne-fetch", Button).disabled = True
+        self.query_one("#ne-fetched", Static).update(
+            "[yellow]Downloading the reports from iExam; this can take a minute…[/yellow]")
+        self.run_worker(self._do_fetch(
+            {"cmid": int(str(cmid)), "course": course, "sitting": sitting}, sitting))
+
+    async def _do_fetch(self, body: Dict[str, Any], sitting: Dict[str, Any]) -> None:
+        try:
+            fetched = await self.api.iexam_fetch(body)
+            files = await self.api.list_exam_files()
+        except APIError as exc:
+            self.query_one("#ne-fetched", Static).update("")
+            self.notify(str(exc), severity="error", timeout=10)
+            return
+        finally:
+            self.query_one("#ne-fetch", Button).disabled = False
+        self.fetched = fetched
+        self.query_one("#examfile", Select).set_options([(e, e) for e in files])
+        self.query_one("#examfile", Select).value = fetched["filename"]  # loads its columns
+        if fetched.get("suggested_name"):
+            self.query_one("#examname", Input).value = fetched["suggested_name"]
+        if fetched.get("course"):
+            self.query_one("#course", Input).value = fetched["course"]
+        self.query_one("#ne-fetched", Static).update(
+            f"Fetched {fetched['filename']} ({fetched.get('students', 0)} students, "
+            f"{fetched.get('questions', 0)} questions); the exam will be linked to Daisy "
+            f"sitting {escape(sitting_label(sitting))}.")
 
     @on(Select.Changed, "#examfile")
     async def _exam_chosen(self, event: Select.Changed) -> None:
@@ -728,6 +923,8 @@ class NewExamScreen(TentanatorScreen):
             payload["name"] = name
         if course:
             payload["course"] = course
+        if self.fetched and self.fetched.get("filename") == str(examfile):
+            payload["daisy_link"] = self.fetched.get("link")
         try:
             exam = await self.api.create_exam(payload)
         except APIError as exc:
@@ -757,6 +954,7 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
         ("g", "graded", "Graded items"),
         ("x", "context_cols", "Context cols"),
         ("v", "second_pass", "Second pass"),
+        ("i", "integration", "Integration"),
     ]
 
     def __init__(self, exam_name: str) -> None:
@@ -777,6 +975,7 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
         # When on, advancing to an ungraded response auto-requests an AI
         # suggestion (mirrors the web client's "auto AI-suggest" toggle).
         self.auto_suggest: bool = False
+        self._cover_poll: Optional[Timer] = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -788,12 +987,14 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
             yield Button("table [b]", id="nav-table")
             yield Button("2nd pass [v]", id="nav-second-pass")
             yield Button("pdf [p]", id="nav-pdf")
+            yield Button("integration [i]", id="nav-integration")
             yield Button("graded [g]", id="nav-graded")
             yield Button("context [x]", id="nav-context")
             yield Button("+questions", id="nav-addq")
         with Horizontal(id="metabar"):
             yield Label("Course:")
             yield Input(placeholder="e.g. CS101", id="course")
+        yield Static("", id="coverbar")
         with Horizontal(id="topbar"):
             yield Select([], id="colselect", prompt="Question")
             yield Select([], id="sessionselect", prompt="Session")
@@ -828,6 +1029,7 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
         self._set_columns()
         if self.current_col:
             await self.refresh_question()
+        await self.refresh_cover()
 
     def _set_columns(self) -> None:
         out_cols = self.exam.get("output_columns", [])
@@ -851,6 +1053,24 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
         self._set_columns()
         if self.current_col:
             await self.refresh_question()
+        await self.refresh_cover()
+
+    async def refresh_cover(self) -> None:
+        """Persistent front-page reminder; hidden once the scan validates."""
+        try:
+            status: Optional[Dict[str, Any]] = await self.api.get_cover_scan(self.exam_name)
+        except APIError:
+            status = None
+        coverbar = self.query_one("#coverbar", Static)
+        ready = bool(status and status.get("state") == "ready")
+        coverbar.display = bool(status) and not ready
+        coverbar.update("" if ready else cover_text(status))
+        checking = bool(status and status.get("state") == "checking")
+        if checking and self._cover_poll is None:
+            self._cover_poll = self.set_interval(COVER_POLL_SECONDS, self.refresh_cover)
+        elif not checking and self._cover_poll is not None:
+            self._cover_poll.stop()
+            self._cover_poll = None
 
     def _open(self, screen: Screen) -> None:
         """Push a per-exam sub-screen and refresh on return."""
@@ -1174,6 +1394,10 @@ class GradingScreen(TentanatorScreen):  # pylint: disable=too-many-public-method
     @on(Button.Pressed, "#nav-pdf")
     def action_pdf(self) -> None:
         self._open(PdfScreen(self.exam_name))
+
+    @on(Button.Pressed, "#nav-integration")
+    def action_integration(self) -> None:
+        self._open(DaisyScreen(self.exam_name))
 
     @on(Button.Pressed, "#nav-graded")
     def action_graded(self) -> None:
@@ -1826,6 +2050,51 @@ class ResultsScreen(TentanatorScreen):
 
 
 PDF_POLL_SECONDS = 3.0
+COVER_POLL_SECONDS = 4.0
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _cover_mismatch_text(status: Dict[str, Any], scan: str, students: str,
+                         detailed: bool) -> str:
+    missing = status.get("missing_ids") or []
+    unexpected = status.get("unexpected_ids") or []
+    text = (f"[red]Front pages in {scan} do not match the roster: "
+            f"{status.get('cover_count') or 0} covers for {students}, "
+            f"{len(missing)} missing, {len(unexpected)} unexpected.[/red]")
+    if not detailed:
+        return text + " [dim]See the PDF tab for IDs.[/dim]"
+    if missing:
+        text += f"\nStudents without a cover ({len(missing)}): {escape(', '.join(missing))}"
+    if unexpected:
+        text += f"\nCovers not on the roster ({len(unexpected)}): {escape(', '.join(unexpected))}"
+    return text
+
+
+def cover_text(status: Optional[Dict[str, Any]], detailed: bool = False) -> str:
+    """Front-page scan validation (``CoverStatus``) as Rich markup."""
+    if not status:
+        return ""
+    state = status.get("state")
+    scan = escape(str(status.get("scanned_pdf")))
+    students = _plural(int(status.get("roster_count") or 0), "student")
+    err = escape(str(status.get("error")))
+    texts = {
+        "missing": (f"[yellow]Daisy front pages: {err}. Upload the scan again.[/yellow]"
+                    if status.get("error") else
+                    "[yellow]Daisy front pages not uploaded yet. Upload the scan as soon as it "
+                    "is available so student IDs can be checked early (PDF tab).[/yellow]"),
+        "checking": (f"[yellow]Checking front pages in {scan} against {students}; "
+                     "this can take several minutes…[/yellow]"),
+        "unavailable": f"[red]Could not check front pages in {scan}: {err}[/red]",
+        "ready": (f"[green]Front pages validated: {scan} has a cover for each of the "
+                  f"{students}.[/green]"),
+    }
+    if state in texts:
+        return texts[str(state)]
+    return _cover_mismatch_text(status, scan, students, detailed)
 
 
 def pdf_job_text(job: Optional[Dict[str, Any]]) -> str:
@@ -1852,7 +2121,7 @@ def pdf_job_text(job: Optional[Dict[str, Any]]) -> str:
 
 
 class PdfScreen(TentanatorScreen):
-    """Generate the results PDF, optionally prepending scanned cover pages."""
+    """Daisy front-page scan (linked + validated) and the results PDF."""
 
     BINDINGS = [("escape", "back", "Back")]
 
@@ -1860,22 +2129,28 @@ class PdfScreen(TentanatorScreen):
         super().__init__()
         self.exam_name = exam_name
         self.job: Optional[Dict[str, Any]] = None
+        self.cover: Optional[Dict[str, Any]] = None
         self._poll: Optional[Timer] = None
+        self._cover_poll: Optional[Timer] = None
 
     def compose(self) -> ComposeResult:
         yield Header()
         with VerticalScroll():
-            yield Label("Results PDF", id="title")
+            yield Label("Daisy front pages", id="title")
             yield Static(
-                "[dim]Renders answer sheets; a matching scan prepends cover pages.[/dim]"
+                "[dim]Upload the scanned front pages as soon as they are available. Every "
+                "cover ID is checked against the roster; only an exact match is used.[/dim]"
             )
-            yield Label("Scanned exam PDF (optional):")
-            yield Select([], id="scan", prompt="No scan selected")
-            yield Static("", id="scaninfo")
+            yield Static("", id="coverstatus")
+            yield Label("Linked scan:")
+            yield Select([], id="scan", prompt="No scan linked")
+            with Horizontal(id="cover-actions"):
+                yield Button("Upload scan", id="uploadscan")
+                yield Button("Unlink", id="unlinkscan")
+            yield Label("Results PDF", id="pdftitle")
             with Horizontal(id="pdf-actions"):
                 yield Button("Generate PDF", id="gen", variant="primary")
                 yield Button("With cover pages", id="gencover")
-                yield Button("Upload scan", id="uploadscan")
                 yield Button("Download", id="download")
             yield Static("", id="pdfstatus")
         yield Footer()
@@ -1885,55 +2160,78 @@ class PdfScreen(TentanatorScreen):
         # return, pick up the latest job and resume polling if it still runs.
         await self._refresh_job()
         await self._load_scans()
+        await self._refresh_cover()
 
     async def _load_scans(self) -> None:
-        self.query_one("#scaninfo", Static).update(
-            "Checking scan cover barcodes; this can take several minutes…"
-        )
         try:
-            scans = await self.api.list_exam_scans(self.exam_name)
+            scans = await self.api.list_scans()
         except APIError as exc:
-            self.query_one("#scaninfo", Static).update("Could not check scans. Try again.")
             self.notify(str(exc), severity="error", timeout=8)
             return
-        eligible = [s for s in scans if s.get("matches")]
-        hidden = len(scans) - len(eligible)
-        needed = scans[0].get("needed") if scans else None
-        self.query_one("#scan", Select).set_options(
-            [(f"{s['filename']} ({s.get('covers')} pages)", s["filename"]) for s in eligible]
-        )
-        if eligible:
-            info = f"{len(eligible)} eligible scan(s)."
-            info += " Matching counts alone do not verify student IDs."
-            if hidden:
-                info += f" {hidden} hidden (front-page count != {needed} students)."
-        else:
-            info = "No scan matches this exam" + (
-                f" (need {needed} front pages, one per student)." if needed is not None else "."
-            )
-        self.query_one("#scaninfo", Static).update(f"[dim]{info}[/dim]")
+        self.query_one("#scan", Select).set_options([(f, f) for f in scans])
+
+    async def _refresh_cover(self) -> None:
+        try:
+            self._show_cover(await self.api.get_cover_scan(self.exam_name))
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+
+    def _show_cover(self, status: Dict[str, Any]) -> None:
+        was_checking = bool(self.cover and self.cover.get("state") == "checking")
+        self.cover = status
+        state = status.get("state")
+        self.query_one("#coverstatus", Static).update(cover_text(status, detailed=True))
+        linked = status.get("scanned_pdf")
+        # The resulting Select.Changed is ignored by _scan_changed: it equals
+        # the linked scan (or is blank).
+        try:
+            self.query_one("#scan", Select).value = linked if linked else Select.BLANK
+        except InvalidSelectValueError:
+            pass
+        self.query_one("#unlinkscan", Button).disabled = not linked
+        running = bool(self.job and self.job.get("status") == "running")
+        self.query_one("#gencover", Button).disabled = running or state != "ready"
+        checking = state == "checking"
+        if checking and self._cover_poll is None:
+            self._cover_poll = self.set_interval(COVER_POLL_SECONDS, self._refresh_cover)
+        elif not checking and self._cover_poll is not None:
+            self._cover_poll.stop()
+            self._cover_poll = None
+        if was_checking and state == "ready":
+            self.notify("Front pages validated", timeout=8)
+        elif was_checking and state in ("invalid", "unavailable"):
+            self.notify("Front pages do not validate; see the IDs listed", severity="error",
+                        timeout=10)
+
+    async def _link(self, scan: Optional[str]) -> None:
+        try:
+            self._show_cover(await self.api.set_cover_scan(self.exam_name, scan))
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+
+    @on(Select.Changed, "#scan")
+    async def _scan_changed(self, event: Select.Changed) -> None:
+        if event.value is Select.BLANK:
+            return
+        if self.cover and event.value == self.cover.get("scanned_pdf"):
+            return
+        await self._link(str(event.value))
+
+    @on(Button.Pressed, "#unlinkscan")
+    async def _unlink(self) -> None:
+        await self._link(None)
 
     @on(Button.Pressed, "#uploadscan")
     def _upload(self) -> None:
-        self.app.push_screen(
-            FilePickerScreen("scans"), self._scan_uploaded
-        )
+        self.app.push_screen(FilePickerScreen("scans"), self._scan_uploaded)
 
     def _scan_uploaded(self, filename: Optional[str]) -> None:
         if filename:
-            self.run_worker(self._check_uploaded_scan(filename))
+            self.run_worker(self._link_uploaded(filename))
 
-    async def _check_uploaded_scan(self, filename: str) -> None:
+    async def _link_uploaded(self, filename: str) -> None:
         await self._load_scans()
-        select = self.query_one("#scan", Select)
-        try:
-            select.value = filename
-        except InvalidSelectValueError:
-            return
-        self.notify(
-            f"{filename} ready. Choose With cover pages to generate the results PDF.",
-            timeout=10,
-        )
+        await self._link(filename)
 
     @on(Button.Pressed, "#gen")
     async def _generate(self) -> None:
@@ -1941,11 +2239,10 @@ class PdfScreen(TentanatorScreen):
 
     @on(Button.Pressed, "#gencover")
     async def _generate_cover(self) -> None:
-        scan = self.query_one("#scan", Select).value
-        if scan is Select.BLANK:
-            self.notify("Select an eligible scan first", severity="warning")
+        if not self.cover or self.cover.get("state") != "ready":
+            self.notify("Needs a validated front-page scan", severity="warning")
             return
-        await self._do_generate(str(scan))
+        await self._do_generate(str(self.cover.get("scanned_pdf")))
 
     async def _do_generate(self, scan: Optional[str]) -> None:
         try:
@@ -1969,8 +2266,9 @@ class PdfScreen(TentanatorScreen):
         elif not running and self._poll is not None:
             self._poll.stop()
             self._poll = None
-        for bid in ("#gen", "#gencover"):
-            self.query_one(bid, Button).disabled = running
+        self.query_one("#gen", Button).disabled = running
+        ready = bool(self.cover and self.cover.get("state") == "ready")
+        self.query_one("#gencover", Button).disabled = running or not ready
         self.query_one("#pdfstatus", Static).update(pdf_job_text(job))
         if was_running and status == "done":
             self.notify("Results PDF ready", timeout=8)
@@ -1989,6 +2287,273 @@ class PdfScreen(TentanatorScreen):
             self.notify(str(exc), severity="error", timeout=8)
             return
         self.notify(f"Downloaded to {res.get('path', '?')}", timeout=8)
+
+    def action_back(self) -> None:
+        self.dismiss(None)
+
+
+DAISY_MODES = [
+    ("Add (students already graded in Daisy keep their grade)", "LAGG_TILL"),
+    ("Replace the grades of the students in the sheet", "ERSATT"),
+    ("Replace, and clear students missing from the sheet", "ERSATT_OCH_TOM"),
+]
+DAISY_ACTION_LABEL = {"grades": "Grades", "graded_pdf": "Graded PDF"}
+
+
+def submission_text(sub: Dict[str, Any]) -> str:
+    """One line for a ``DaisySubmission`` (audit log entry)."""
+    mode = f" ({sub['mode']})" if sub.get("mode") else ""
+    outcome = (f"failed: {sub['error']}" if sub.get("error")
+               else f"Daisy answered {sub.get('status_code') or '?'}")
+    return (f"{str(sub.get('at', ''))[:16].replace('T', ' ')}: "
+            f"{DAISY_ACTION_LABEL.get(sub.get('action', ''), '?')}{mode}, "
+            f"{sub.get('students', 0)} students, {sub.get('file', '')}; {outcome}")
+
+
+def _counts(qs: List[Dict[str, Any]]) -> str:
+    total = sum(q.get("students", 0) for q in qs)
+    per = ", ".join(f"{q['label']}: {q['students']}" for q in qs)
+    return f"{total}{f' ({per})' if per else ''}"
+
+
+def points_text(p: Dict[str, Any]) -> str:
+    """Summary of an ``IExamPoints`` pull."""
+    text = (f"Took {_counts(p['pulled'])} points from iExam" if p.get("pulled")
+            else "No new points in iExam")
+    if p.get("conflicts"):
+        text += (f"; {p['conflicts']} graded differently here and in iExam, queued as "
+                 "conflicts on the Import tab")
+    left = p.get("still_ungraded") or []
+    return text + (f". Still needs grading: {_counts(left)} answers." if left
+                   else ". Every answer is graded.")
+
+
+class DaisyScreen(TentanatorScreen):  # pylint: disable=too-many-instance-attributes
+    """Daisy for one exam: its sitting (linked when the exam was created from
+    Daisy; changeable here), the scan from Daisy validated as the front pages,
+    and reporting grades / the graded PDF to Daisy. Submitting needs every
+    blocker cleared (the backend re-checks them)."""
+
+    BINDINGS = [("escape", "back", "Back")]
+
+    def __init__(self, exam_name: str) -> None:
+        super().__init__()
+        self.exam_name = exam_name
+        self.link: Optional[Dict[str, Any]] = None
+        self.picked: Optional[Dict[str, Any]] = None
+        self.preview: Optional[Dict[str, Any]] = None
+        self.problem: Optional[str] = None
+        self.changing = False
+        self.points: Optional[Dict[str, Any]] = None
+        self._cover_poll: Optional[Timer] = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll():
+            yield Label("iExam & Daisy integration", id="title")
+            yield Static("", id="dy-dsv")
+            yield Label("Daisy sitting", classes="section")
+            yield Static("", id="dy-link")
+            yield SittingPicker()
+            with Horizontal(classes="dy-actions"):
+                yield Button("Link this sitting", id="dy-savelink", variant="primary")
+                yield Button("Change sitting", id="dy-change")
+                yield Button("Unlink", id="dy-unlink")
+            yield Label("Front pages from Daisy", classes="section")
+            yield Static("", id="dy-cover")
+            yield Button("Fetch scan from Daisy", id="dy-fetchscan")
+            yield Label("Points graded in iExam", classes="section")
+            yield Static("[dim]Pulls points graded directly in iExam (e.g. by a colleague). "
+                         "Compared with iExam as last read: changes there are taken unless the "
+                         "answer was also graded differently here, which becomes a conflict. "
+                         "Nothing graded here is overwritten.[/dim]", id="dy-pointsinfo")
+            yield Static("", id="dy-points")
+            yield Button("Pull points from iExam", id="dy-checkpoints")
+            yield Label("Report to Daisy", classes="section")
+            yield Static("", id="dy-preview")
+            yield Select(DAISY_MODES, id="dy-mode", value="LAGG_TILL", allow_blank=False)
+            with Horizontal(classes="dy-actions"):
+                yield Button("Import grades into Daisy", id="dy-grades", variant="primary")
+                yield Button("Upload graded PDF to Daisy", id="dy-pdf")
+            yield Static("", id="dy-history")
+            yield DataTable(id="dy-rows")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        self.query_one("#dy-rows", DataTable).add_columns("PERSONID", "Grade")
+        try:
+            self.problem = dsv_problem(await self.api.dsv_status())
+            self.link = await self.api.get_daisy_link(self.exam_name)
+            exam = await self.api.get_exam(self.exam_name)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        self.query_one("#dy-dsv", Static).update(
+            f"[yellow]{escape(self.problem)}[/yellow]" if self.problem else "")
+        self.query_one(SittingPicker).set_code(exam.get("course") or "")
+        self.query_one("#dy-fetchscan", Button).disabled = self.problem is not None
+        self._show_link()
+        await self._refresh_cover()
+        await self._refresh_preview()
+
+    def _show_link(self) -> None:
+        l = self.link
+        text = (f"Daisy sitting {l['examtillf_id']} (course offering {l['momenttillf_id']})"
+                + (f", iExam course {l['iexam_course_id']}" if l.get("iexam_course_id") else "")
+                if l else "No sitting linked yet.")
+        self.query_one("#dy-link", Static).update(text)
+        picking = self.problem is None and (l is None or self.changing)
+        self.query_one(SittingPicker).display = picking
+        self.query_one("#dy-savelink", Button).display = picking
+        self.query_one("#dy-change", Button).display = (
+            self.problem is None and l is not None and not self.changing)
+        self.query_one("#dy-unlink", Button).display = l is not None
+        self.query_one("#dy-checkpoints", Button).disabled = (
+            self.problem is not None or not (l or {}).get("iexam_course_id"))
+
+    def on_sitting_picker_picked(self, event: SittingPicker.Picked) -> None:
+        self.picked = event.sitting
+
+    async def _save_link(self, link: Optional[Dict[str, Any]]) -> None:
+        try:
+            self.link = await self.api.set_daisy_link(self.exam_name, link)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        self.changing = False
+        self._show_link()
+        await self._refresh_preview()
+
+    @on(Button.Pressed, "#dy-savelink")
+    async def _link(self) -> None:
+        if not self.picked:
+            self.notify("Find the course and choose the sitting first", severity="warning")
+            return
+        p = self.picked
+        await self._save_link({"momenttillf_id": p["momenttillf_id"],
+                               "examtillf_id": p["examtillf_id"],
+                               "iexam_course_id": p.get("iexam_course_id")})
+
+    @on(Button.Pressed, "#dy-change")
+    def _change(self) -> None:
+        self.changing = True
+        self._show_link()
+
+    @on(Button.Pressed, "#dy-unlink")
+    async def _unlink(self) -> None:
+        await self._save_link(None)
+
+    @on(Button.Pressed, "#dy-fetchscan")
+    def _fetch_scan(self) -> None:
+        if not self.link:
+            self.notify("Link a Daisy sitting first", severity="warning")
+            return
+        self.query_one("#dy-fetchscan", Button).disabled = True
+        self.query_one("#dy-cover", Static).update(
+            "[yellow]Downloading the scan from Daisy; this can take a few minutes…[/yellow]")
+        self.run_worker(self._do_fetch_scan())
+
+    async def _do_fetch_scan(self) -> None:
+        try:
+            await self.api.daisy_fetch_scan(self.exam_name)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=10)
+        self.query_one("#dy-fetchscan", Button).disabled = False
+        await self._refresh_cover()
+        await self._refresh_preview()
+
+    @on(Button.Pressed, "#dy-checkpoints")
+    def _pull_points(self) -> None:
+        self.query_one("#dy-checkpoints", Button).disabled = True
+        self.query_one("#dy-points", Static).update(
+            "[yellow]Downloading the reports from iExam; this can take a minute…[/yellow]")
+        self.run_worker(self._do_pull_points())
+
+    async def _do_pull_points(self) -> None:
+        try:
+            self.points = await self.api.iexam_points(self.exam_name)
+        except APIError as exc:
+            self.query_one("#dy-points", Static).update("")
+            self.notify(str(exc), severity="error", timeout=10)
+            return
+        finally:
+            self.query_one("#dy-checkpoints", Button).disabled = False
+        self.query_one("#dy-points", Static).update(escape(points_text(self.points)))
+        await self._refresh_preview()
+
+    async def _refresh_cover(self) -> None:
+        try:
+            status = await self.api.get_cover_scan(self.exam_name)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        self.query_one("#dy-cover", Static).update(cover_text(status, detailed=True))
+        checking = status.get("state") == "checking"
+        if checking and self._cover_poll is None:
+            self._cover_poll = self.set_interval(COVER_POLL_SECONDS, self._refresh_cover)
+        elif not checking and self._cover_poll is not None:
+            self._cover_poll.stop()
+            self._cover_poll = None
+            await self._refresh_preview()
+
+    async def _refresh_preview(self) -> None:
+        try:
+            pv = await self.api.daisy_preview(self.exam_name)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=8)
+            return
+        self.preview = pv
+        if not self.points:
+            last = pv.get("last_iexam_pull")
+            self.query_one("#dy-points", Static).update(
+                f"[dim]Last pulled {str(last)[:16].replace('T', ' ')}.[/dim]" if last
+                else "[dim]Not pulled since the exam was created.[/dim]")
+        rows = pv.get("rows") or []
+        lines = [f"- {escape(b)}" for b in pv.get("blockers") or []]
+        if not lines:
+            lines.append("[green]Ready to import the grades.[/green]")
+        if pv.get("pdf_blockers"):
+            lines.append("Graded PDF upload:")
+            lines += [f"- {escape(b)}" for b in pv["pdf_blockers"]]
+        pdf = f"; results PDF {escape(str(pv['results_pdf']))}" if pv.get("results_pdf") else ""
+        lines.append(f"[dim]{len(rows)} students, first column {pv.get('id_column')}{pdf}.[/dim]")
+        self.query_one("#dy-preview", Static).update("\n".join(lines))
+        grades = self.query_one("#dy-grades", Button)
+        upload = self.query_one("#dy-pdf", Button)
+        grades.disabled = not pv.get("can_submit_grades")
+        upload.disabled = not pv.get("can_upload_pdf")
+        history = [escape(submission_text(x)) for x in pv.get("submissions") or []]
+        self.query_one("#dy-history", Static).update(
+            "Sent to Daisy before:\n" + "\n".join(history) if history else "")
+        table = self.query_one("#dy-rows", DataTable)
+        table.clear()
+        for r in rows:
+            table.add_row(r.get("id", ""), r.get("grade", ""))
+
+    @on(Button.Pressed, "#dy-grades")
+    async def _send_grades(self) -> None:
+        await self._send("grades")
+
+    @on(Button.Pressed, "#dy-pdf")
+    async def _send_pdf(self) -> None:
+        await self._send("graded_pdf")
+
+    async def _send(self, action: str) -> None:
+        """WRITE to Daisy; the backend refuses unless every blocker is clear."""
+        pv = self.preview or {}
+        body: Dict[str, Any] = {"fingerprint": pv.get("fingerprint", "")}
+        if action == "grades":
+            body["mode"] = str(self.query_one("#dy-mode", Select).value)
+        for wid in ("#dy-grades", "#dy-pdf"):
+            self.query_one(wid, Button).disabled = True
+        try:
+            sent = (await self.api.daisy_submit_grades(self.exam_name, body) if action == "grades"
+                    else await self.api.daisy_upload_pdf(self.exam_name, body))
+            self.notify(f"{submission_text(sent)}. Check the result in Daisy.", timeout=15)
+        except APIError as exc:
+            self.notify(str(exc), severity="error", timeout=15)
+        finally:
+            await self._refresh_preview()
 
     def action_back(self) -> None:
         self.dismiss(None)
@@ -2521,6 +3086,17 @@ class TentanatorTUI(App):
     #colselect { width: 28; }
     #sessionselect { width: 22; }
     #progress { padding: 1 2; }
+    #coverbar { padding: 0 2; height: auto; }
+    .section { padding: 1 2 0 2; text-style: bold; }
+    .dy-actions { height: auto; padding: 0 1; }
+    #dy-rows { height: auto; max-height: 20; margin: 0 1; }
+    #dy-link, #dy-cover, #dy-preview, #dy-history, #ne-dsv, #ne-fetched,
+    #dy-points, #dy-pointsinfo {
+        padding: 0 2; height: auto;
+    }
+    #coverstatus { padding: 1 2; height: auto; }
+    #pdftitle { padding: 1 2; text-style: bold; }
+    #cover-actions, #pdf-actions { height: auto; padding: 0 1; }
     #responsebox { height: 1fr; border: round $primary; margin: 0 1; padding: 1; }
     #aibox { padding: 1 2; height: auto; }
     #gradebar { height: auto; padding: 1 1; }

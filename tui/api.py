@@ -13,6 +13,8 @@ from urllib.parse import quote
 import httpx
 
 DEFAULT_BASE_URL = os.getenv("TENTANATOR_API", "http://127.0.0.1:8787")
+# iExam report and Daisy scan downloads run through the bridge and take minutes.
+DSV_FETCH_TIMEOUT = 900.0
 
 
 def _p(seg: Any) -> str:
@@ -260,6 +262,67 @@ class TentanatorAPI:
 
     async def list_exam_scans(self, name: str) -> List[Dict[str, Any]]:
         return await self._request("GET", f"/api/exams/{_p(name)}/scans")
+
+    # Daisy front-page scan linked to the exam, validated id-by-id against the
+    # roster. GET never blocks: state is "checking" while barcodes decode.
+    async def get_cover_scan(self, name: str) -> Dict[str, Any]:
+        return await self._request("GET", f"/api/exams/{_p(name)}/cover-scan")
+
+    async def set_cover_scan(self, name: str, scanned_pdf: Optional[str]) -> Dict[str, Any]:
+        return await self._request(
+            "PUT", f"/api/exams/{_p(name)}/cover-scan", json={"scanned_pdf": scanned_pdf})
+
+    # -- iExam/Daisy integration (read-only, via the dsv-bridge) ------------
+    async def dsv_status(self) -> Dict[str, Any]:
+        return await self._request("GET", "/api/dsv/status")
+
+    async def dsv_sittings(self, momenttillf_id: int) -> List[Dict[str, Any]]:
+        return await self._request(
+            "GET", "/api/dsv/sittings", params={"momenttillf_id": momenttillf_id})
+
+    async def iexam_quizzes(self, course_id: int) -> List[Dict[str, Any]]:
+        return await self._request("GET", f"/api/dsv/iexam/courses/{course_id}/quizzes")
+
+    async def dsv_courses(self, code: str, semester: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Daisy course offerings matching ``code`` (default: current semester)."""
+        params = {"code": code, **({"semester": semester} if semester else {})}
+        return await self._request("GET", "/api/dsv/courses", params=params)
+
+    async def iexam_fetch(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """Download a quiz's grades + responses from iExam and combine them
+        (``IExamFetchRequest``: cmid, and the Daisy course + sitting)."""
+        return await self._request("POST", "/api/dsv/iexam/fetch", json=body,
+                                   timeout=DSV_FETCH_TIMEOUT)
+
+    async def get_daisy_link(self, name: str) -> Optional[Dict[str, Any]]:
+        return await self._request("GET", f"/api/exams/{_p(name)}/daisy-link")
+
+    async def set_daisy_link(self, name: str,
+                             link: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return await self._request("PUT", f"/api/exams/{_p(name)}/daisy-link", json=link)
+
+    async def daisy_fetch_scan(self, name: str) -> Dict[str, Any]:
+        """Fetch the linked sitting's scan from Daisy and link it as the cover scan."""
+        return await self._request("POST", f"/api/exams/{_p(name)}/daisy/fetch-scan",
+                                   timeout=DSV_FETCH_TIMEOUT)
+
+    async def daisy_preview(self, name: str) -> Dict[str, Any]:
+        return await self._request("GET", f"/api/exams/{_p(name)}/daisy/preview")
+
+    async def iexam_points(self, name: str) -> Dict[str, Any]:
+        """Pull points graded in iExam (three-way merge against iExam as last read)."""
+        return await self._request("POST", f"/api/exams/{_p(name)}/iexam/points",
+                                   timeout=DSV_FETCH_TIMEOUT)
+
+    async def daisy_submit_grades(self, name: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """WRITE to Daisy: refused by the backend unless every blocker is clear."""
+        return await self._request("POST", f"/api/exams/{_p(name)}/daisy/submit-grades",
+                                   json=body, timeout=DSV_FETCH_TIMEOUT)
+
+    async def daisy_upload_pdf(self, name: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        """WRITE to Daisy: refused by the backend unless every blocker is clear."""
+        return await self._request("POST", f"/api/exams/{_p(name)}/daisy/upload-pdf",
+                                   json=body, timeout=DSV_FETCH_TIMEOUT)
 
     # -- second pass (students close to a better grade) -------------------
     async def second_pass(self, name: str, margin: float = 1.0) -> Dict[str, Any]:

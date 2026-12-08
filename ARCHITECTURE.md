@@ -143,7 +143,7 @@ status.
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | GET | `/api/exams?archived=false&course=` | none | `ExamSummary[]` (optional `course` filter) |
-| POST | `/api/exams` | `CreateExam` | `Exam` |
+| POST | `/api/exams` | `CreateExam` (`exam_file`, columns, `name?`, `course?`, `daisy_link?`) | `Exam` (with `daisy_link`, linked to that Daisy sitting) |
 | GET | `/api/exams/{name}` | none | `Exam` |
 | PUT | `/api/exams/{name}` | `{ course? }` | `Exam` |
 | DELETE | `/api/exams/{name}` | none | `204` |
@@ -197,7 +197,9 @@ the evaluated numeric total (for export).
 | GET | `/api/exams/{name}/second-pass?margin=1` | none | `SecondPassReport` (students within `margin` points of a better grade, plus the scheme's `rounding`) |
 | POST | `/api/exams/{name}/export/second-pass` | `{ margin? }` | second-pass review `.xlsx` (attachment) |
 | POST | `/api/exams/{name}/second-pass/import` | `{ file, dry_run? }` | `SecondPassImport` (filled review sheet; overwrites, except changed-on-both-sides cells are queued as conflicts) |
-| GET | `/api/exams/{name}/scans` | none | `ScanMatch[]` (scans eligible for cover pages) |
+| GET | `/api/exams/{name}/scans` | none | `ScanMatch[]` (every scan's cover ids vs the roster: `matches` only on an exact id match, plus `missing_ids`/`unexpected_ids`; waits for uncached decodes) |
+| GET | `/api/exams/{name}/cover-scan` | none | `CoverStatus` (linked Daisy front-page scan; never blocks, `checking` while decoding) |
+| PUT | `/api/exams/{name}/cover-scan` | `{ scanned_pdf: string \| null }` | `CoverStatus` (link or unlink the scan and start validating it) |
 | POST | `/api/exams/{name}/export/daisy` | none | Daisy `id,grade` `.xlsx` (attachment) |
 | POST | `/api/exams/{name}/export/csv` | none | per-question `.csv` (attachment) |
 | POST | `/api/exams/{name}/export/results-pdf` | `{ scanned_pdf? }` | `202 PdfJob` (starts a background render, or returns the running one; PDF lands in `graded_exams/`) |
@@ -208,6 +210,22 @@ the evaluated numeric total (for export).
 (`id_column`/`mappings` may be omitted for a sheet with the export state column;
 `ImportSummary` reports `snapshot` and the `mappings` actually used).
 `ResolveReq = { output_col, row_id, choose }` (`choose ∈ existing | incoming`).
+
+### iExam/Daisy integration (dsv-bridge)
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| GET | `/api/dsv/status` | none | `DsvStatus` (`enabled`, `reachable`, `configured`, `error`) |
+| GET | `/api/dsv/courses?code=&semester=` | none | `DaisyCourse[]` (course offerings whose code matches; semester `HT2026`/`VT2027`, default the current one) |
+| GET | `/api/dsv/sittings?momenttillf_id=` | none | `DaisySitting[]` (a Daisy course offering's sittings, each with its iExam course) |
+| GET | `/api/dsv/iexam/courses/{course_id}/quizzes` | none | `IExamQuiz[]` |
+| POST | `/api/dsv/iexam/fetch` | `IExamFetchRequest` (`cmid`, `output_name?`, `course?`, `sitting?`) | `IExamFetch` (grades + responses reports downloaded into `exams_in_raw/`, combined into `exams/` like `combine-moodle`; with the course and sitting the sheet is named after the sitting and `suggested_name`, `course` and `link` are returned for `POST /api/exams` with `daisy_link`) |
+| GET | `/api/exams/{name}/daisy-link` | none | `DaisyLink \| null` |
+| PUT | `/api/exams/{name}/daisy-link` | `DaisyLink \| null` | `DaisyLink \| null` (link or unlink the exam's Daisy sitting) |
+| POST | `/api/exams/{name}/daisy/fetch-scan` | none | `CoverStatus` (sitting's scan downloaded into `scans/` and linked as the front-page scan) |
+| GET | `/api/exams/{name}/daisy/preview` | none | `DaisyPreview` (grade rows, ungraded questions, cover state, results PDF, `blockers` / `pdf_blockers`, `can_submit_grades` / `can_upload_pdf`, `fingerprint`, past `submissions`) |
+| POST | `/api/exams/{name}/iexam/points` | none | `IExamPoints` (pull points graded in iExam: the linked sitting's quiz is fetched into `exams_in_raw/iexam_points/` and merged three-way per cell against iExam as last read; `pulled` and `still_ungraded` per question, `conflicts` queued) |
+| POST | `/api/exams/{name}/daisy/submit-grades` | `DaisySubmitRequest` (`fingerprint`, `mode`) | `DaisySubmission`; **writes to Daisy**, 409 unless every blocker is clear and the fingerprint is the current one |
+| POST | `/api/exams/{name}/daisy/upload-pdf` | `DaisySubmitRequest` (`fingerprint`) | `DaisySubmission`; **writes to Daisy**, 409 unless every blocker and PDF blocker is clear and the fingerprint is the current one |
 
 ### Global question bank (app-wide; not exam/course-scoped)
 
@@ -316,11 +334,26 @@ in Rust. `POST /render { exam, scanned_pdf? }` fetches `render-data` from the
 backend, renders a LaTeX answer sheet per student (responses, marks, grade, a
 Code128 id barcode). When a scanned exam PDF is provided in `data/scans/`, it
 prepends each student's original cover page (matched by PDF417 barcode), then
-concatenates to `graded_exams/<exam>_results.pdf`. Cover-barcode counts (`POST /covers`, used to
-offer only scans matching the exam's student count) are slow on large scans, so
+concatenates to `graded_exams/<exam>_results.pdf`. Cover-barcode decodes (`POST /covers`, returning
+the cover ids used to validate a scan against the exam roster) are slow on large scans, so
 they are cached in memory and in `scans/.covers_cache.json` (keyed by file name,
 mtime and size), surviving renderer restarts; the backend allows that call 15
-minutes for a first decode. Rendering itself takes minutes for a few hundred
+minutes for a first decode.
+
+**Front-page validation** (`backend/src/covers.rs`, issue #7): each exam can link
+one Daisy front-page scan (`cover_scans` table, `PUT …/cover-scan`). The backend
+compares the decoded cover ids (`POST /covers` returns `ids`) with the roster ids
+(`row_id` over the exam's id columns): `CoverStatus.state` is `missing` (no scan
+linked, or the file is gone), `checking` (decode running on its own task; the GET
+never blocks and clients poll), `invalid` (ids differ; `missing_ids` lists
+students without a cover, `unexpected_ids` covers not on the roster), `ready`
+(id sets equal) or `unavailable` (renderer off or decode failed; retried on the
+next request). Equal counts alone never make a scan `ready`. Decodes are cached
+in memory by file name, size and mtime, so a replaced scan is re-checked, and the
+roster is read on every request, so a changed exam file or id column
+re-validates. Both clients show a persistent reminder on the exam until the
+scan is `ready`, and offer "with cover pages" only then. Uploading is a client
+state (the `PUT /api/files/scans/…` in flight). Rendering itself takes minutes for a few hundred
 students, so it runs as a background job (`backend/src/pdf_jobs.rs`): `POST
 …/export/results-pdf` spawns the `/render` call (allowed 30 minutes) and returns
 a `PdfJob` at once; clients poll `GET …/export/results-pdf` (`status` ∈
@@ -329,6 +362,61 @@ a `PdfJob` at once; clients poll `GET …/export/results-pdf` (`status` ∈
 exam is kept in memory (a second POST while running returns the running job); a
 backend restart forgets it, but a finished PDF stays in `graded_exams/`. The backend reaches it via
 `RENDERER_URL`. Generalized from `reference/pvt/scripts/01-03`.
+
+### iExam/Daisy bridge (`dsv-bridge/`, issue #8)
+
+A small Python service (FastAPI + [dsv-wrapper](https://github.com/Edwinexd/dsv-wrapper))
+and the only component holding SU credentials (`SU_USERNAME`/`SU_PASSWORD`, given
+to its container alone via `DSV_ENV_FILE`, default `.env.dsv`). It logs in through
+SU's IdP and reads Daisy's course search and course *Examination* tab
+(offerings, and their sittings each linked to its iExam course), iExam course
+pages and quiz report downloads (the report page's GET download form, so the
+files equal the manual Excel downloads), and Daisy's per-sitting scanned-exams
+PDF (`skannadeTentor.jspa`, built on every request). Fetched files go into the
+data dir (`exams_in_raw/`, `scans/`); everything else (exam to sitting links in
+`daisy_links`, combining, naming, cover validation, the submission gate) is
+backend logic in `backend/src/dsv.rs` and `routes.rs`. The backend reaches it via
+`DSV_BRIDGE_URL`; unset, `GET /api/dsv/status` reports it disabled and both
+clients hide the integration.
+
+**New exam from Daisy.** On the new-exam page/screen you search the course code
+(current semester unless given), pick the offering and the sitting (only sittings
+held in iExam are listed) and fetch its iExam quiz. The sheet is named after the
+sitting (`IDSV_HT2026_2026-12-07_0900-1200`), the name (`IDSV-HT2026-1207-0900-1200`)
+and course are prefilled, and creating the exam stores its Daisy link
+(`daisy_link`). The Integration tab only needs a picker to change or set a link by hand.
+
+**Points graded in iExam.** When someone grades questions directly in iExam
+after the exam was created, the Integration tab pulls them (`POST .../iexam/points`).
+Each point cell is merged three-way (`snapshot::merge`): the base is iExam's value
+as last read (`iexam_reads`, written on every pull; until a cell's first change
+it is the exam's own sheet), `""` meaning no points yet (iExam's "Requires
+grading" text never becomes a grade). Unchanged in iExam since the last read:
+left alone, whatever was done here. Changed in iExam and untouched here
+(including an answer that needed grading and is still ungraded here): taken.
+Changed on both sides differently: an import conflict to review (which blocks
+submitting); identically: nothing. The pull time is kept (`iexam_pulls`) and
+shown on the Integration tab, with what was taken and what still needs grading.
+
+**Submitting to Daisy** (grade import: `importeraBetyg.jspa` with `kolumnInnehall`
+and `importMode`; graded-PDF upload: `laddaUppBetygsattaTentor.jspa`). Gates, all
+enforced by the backend on every submit, not just shown by the clients:
+
+- every student has every question graded (no estimates), no unresolved import
+  conflicts, every student has a final grade, a sitting is linked, and the
+  front pages are validated against the roster;
+- for the PDF also: a results PDF rendered by this backend run with the linked
+  scan's cover pages, none missing, every student, started after the last
+  grading/scheme/config change;
+- the request carries the preview's `fingerprint` (sitting, every id + grade,
+  the PDF render), so anything changed since the user reviewed it is refused;
+- one submission at a time; the bridge only sends files under `graded_exams/`
+  (the grade sheet is kept in `graded_exams/daisy_submissions/`).
+
+Every attempt, failures included, is logged in `daisy_submissions` and listed
+on the Integration tab. The Daisy-format grade sheet export (`POST .../export/daisy`)
+is refused the same way while any question still needs grading. Daisy's response
+is only checked for an HTTP error, so check the result in Daisy after submitting.
 
 ## Quick start (Docker)
 
@@ -343,6 +431,8 @@ cp .env.example .env        # then edit in your OPENAI_API_KEY / CEREBRAS_API_KE
 mkdir -p exams
 cp /path/to/your-exam.xlsx exams/
 #    For results PDFs with cover pages, also: cp scanned-exam.pdf scans/
+#    (optional) iExam/Daisy: put SU_USERNAME/SU_PASSWORD in .env.dsv, or point
+#    DSV_ENV_FILE at an existing file, e.g. ../dsv-wrapper/.env
 
 # 3. Start the backend + web UI
 docker compose up -d --build
@@ -369,15 +459,15 @@ host. Files written by the backend container are root-owned; `sudo chown -R
 "$USER" .` if you need to edit them directly.
 
 **CI/CD**: `.github/workflows/ci.yml` runs `cargo test` and the web typecheck on
-every push/PR, then on `master` and `v*` tags builds and publishes the three
-images to GHCR as `ghcr.io/<owner>/tentanator-{backend,web,tui}` (tagged
+every push/PR, then on `master` and `v*` tags builds and publishes the
+images to GHCR as `ghcr.io/<owner>/tentanator-{backend,web,tui,results-renderer,dsv-bridge}` (tagged
 `latest`, the commit SHA, and the semver on tags). To run the published images
 instead of building locally, point the `image:` keys in `docker-compose.yml` at
 the GHCR tags and drop the `build:` lines.
 
 ## Running locally (without Docker)
 
-Three processes; keys come from the repo-root `.env` (the backend walks up to
+Three processes (plus the optional iExam/Daisy bridge); keys come from the repo-root `.env` (the backend walks up to
 find it).
 
 ```bash
@@ -392,6 +482,12 @@ TENTANATOR_API=http://127.0.0.1:8787 python app.py
 # 3. Web (separate terminal)
 cd web && npm install
 VITE_API_BASE=http://127.0.0.1:8787 npm run dev       # http://localhost:3000
+
+# 4. (optional) iExam/Daisy bridge; start the backend with
+#    DSV_BRIDGE_URL=http://127.0.0.1:8010
+cd dsv-bridge && python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt -e ../../dsv-wrapper
+SU_USERNAME=... SU_PASSWORD=... TENTANATOR_DATA_DIR=.. uvicorn server:app --port 8010
 ```
 
 Backend tests: `cd backend && cargo test`.

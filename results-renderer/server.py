@@ -44,10 +44,10 @@ def health():
 
 @app.post("/covers")
 def covers(req: CoversReq):
-    """Count the distinct cover pages (barcodes) decodable from a scanned PDF.
+    """Decode the distinct cover-page student ids (barcodes) in a scanned PDF.
 
-    Used by the backend to offer only scans whose front-page count matches the
-    examination's student count.
+    The backend compares these ids with the examination roster; a scan is only
+    used for cover pages when both id sets are equal.
     """
     scan = _resolve_scan(req.scanned_pdf)
     ids = cover_ids(scan)

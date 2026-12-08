@@ -1,6 +1,7 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { api } from '#/lib/api'
+import { api, type DaisyCourse, type DaisySitting, type IExamFetch, type IExamQuiz } from '#/lib/api'
+import { SittingPicker, dsvProblem, sittingLabel, useDsvStatus } from '#/components/SittingPicker'
 import {
   Card,
   CardHeader,
@@ -23,7 +24,7 @@ import {
   SelectItem,
 } from '#/components/ui/select'
 import { PageShell, PageHeader } from '#/components/PageShell'
-import { Wand2 } from 'lucide-react'
+import { CloudDownload, Loader2, Wand2 } from 'lucide-react'
 
 export const Route = createFileRoute('/new')({ component: NewSession })
 
@@ -54,6 +55,105 @@ function ColumnPicker({ title, columns, selected, onToggle }: ColumnPickerProps)
   )
 }
 
+/**
+ * Start from Daisy: pick the course and sitting, fetch its iExam quiz, and hand
+ * the combined sheet (with suggested name, course and Daisy link) to the form.
+ */
+function FromDaisy({ onFetched }: { onFetched: (f: IExamFetch, label: string) => void }) {
+  const dsv = useDsvStatus()
+  const [course, setCourse] = useState<DaisyCourse | null>(null)
+  const [sitting, setSitting] = useState<DaisySitting | null>(null)
+  const [quizzes, setQuizzes] = useState<IExamQuiz[]>([])
+  const [cmid, setCmid] = useState('')
+  const [fetching, setFetching] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function pick(c: DaisyCourse | null, st: DaisySitting | null) {
+    setCourse(c)
+    setSitting(st)
+    setQuizzes([])
+    setCmid('')
+    if (!st?.iexam_course_id) return
+    setError(null)
+    try {
+      const qs = await api.iexamQuizzes(st.iexam_course_id)
+      setQuizzes(qs)
+      if (qs.length === 1) setCmid(String(qs[0].cmid))
+      if (qs.length === 0) setError('That iExam course has no quiz.')
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  async function fetchQuiz() {
+    if (!course || !sitting || !cmid) return
+    setError(null)
+    setFetching(true)
+    try {
+      const f = await api.iexamFetch({ cmid: Number(cmid), course, sitting })
+      onFetched(f, sittingLabel(sitting))
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setFetching(false)
+    }
+  }
+
+  const problem = dsvProblem(dsv)
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <CloudDownload className="h-5 w-5" />
+          From Daisy &amp; iExam
+        </CardTitle>
+        <CardDescription>
+          Choose the course and the sitting: its iExam quiz is downloaded and combined, and the exam
+          is linked to the sitting in Daisy.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {problem ? (
+          <p className="text-sm text-muted-foreground">{problem}</p>
+        ) : (
+          <>
+            <SittingPicker onPick={(c, st) => { void pick(c, st) }} disabled={fetching} />
+            {quizzes.length > 1 && (
+              <Select value={cmid} onValueChange={setCmid} disabled={fetching}>
+                <SelectTrigger>
+                  <SelectValue placeholder="Choose the iExam quiz" />
+                </SelectTrigger>
+                <SelectContent>
+                  {quizzes.map((q) => (
+                    <SelectItem key={q.cmid} value={String(q.cmid)}>{q.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+            {quizzes.length === 1 && (
+              <p className="text-sm text-muted-foreground">iExam quiz: {quizzes[0].name}</p>
+            )}
+            {fetching && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Downloading the reports from iExam; this can take a minute…
+              </p>
+            )}
+            {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+          </>
+        )}
+      </CardContent>
+      {!problem && (
+        <CardFooter className="justify-end">
+          <Button onClick={() => { void fetchQuiz() }} disabled={fetching || !sitting || !cmid}>
+            {fetching ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CloudDownload className="mr-1 h-4 w-4" />}
+            Fetch from iExam
+          </Button>
+        </CardFooter>
+      )}
+    </Card>
+  )
+}
+
 function NewSession() {
   const navigate = useNavigate()
   const [exams, setExams] = useState<string[]>([])
@@ -66,6 +166,18 @@ function NewSession() {
   const [course, setCourse] = useState('')
   const [detected, setDetected] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  // The sheet fetched from iExam and the sitting it came from; the link is
+  // only stored while that sheet is still the selected file.
+  const [fetched, setFetched] = useState<{ f: IExamFetch; label: string } | null>(null)
+  const daisyLink = fetched && fetched.f.filename === examFile ? fetched.f.link : null
+
+  async function applyFetched(f: IExamFetch, label: string) {
+    setFetched({ f, label })
+    setExams(await api.listExamFiles())
+    setExamFile(f.filename)
+    if (f.suggested_name) setName(f.suggested_name)
+    if (f.course) setCourse(f.course)
+  }
 
   useEffect(() => {
     api.listExamFiles().then(setExams).catch((e: Error) => setError(e.message))
@@ -125,6 +237,7 @@ function NewSession() {
         output_columns: out,
         name: name || undefined,
         course: course || undefined,
+        daisy_link: daisyLink,
       })
       navigate({ to: '/exam/$name', params: { name: exam.name } })
     } catch (e) {
@@ -135,6 +248,8 @@ function NewSession() {
   return (
     <PageShell>
       <PageHeader title="New exam" />
+
+      <FromDaisy onFetched={(f, label) => { void applyFetched(f, label).catch((e: Error) => setError(e.message)) }} />
 
       <Card>
         <CardHeader>
@@ -155,6 +270,15 @@ function NewSession() {
               </SelectContent>
             </Select>
           </div>
+
+          {daisyLink && fetched && (
+            <Alert>
+              <AlertDescription>
+                Fetched from iExam ({fetched.f.students} students, {fetched.f.questions} questions);
+                the exam will be linked to Daisy sitting {fetched.label}.
+              </AlertDescription>
+            </Alert>
+          )}
 
           {detected > 0 && (
             <Alert>

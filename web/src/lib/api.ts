@@ -10,6 +10,23 @@
 // transport shapes that have no dedicated Rust struct stay hand-written here.
 
 import type { AIGradeSuggestion } from './generated/AIGradeSuggestion'
+import type { CoverState } from './generated/CoverState'
+import type { CoverStatus } from './generated/CoverStatus'
+import type { DaisyAction } from './generated/DaisyAction'
+import type { DaisyCourse } from './generated/DaisyCourse'
+import type { DaisyGradeRow } from './generated/DaisyGradeRow'
+import type { DaisyLink } from './generated/DaisyLink'
+import type { DaisyPreview } from './generated/DaisyPreview'
+import type { DaisySitting } from './generated/DaisySitting'
+import type { DaisySubmission } from './generated/DaisySubmission'
+import type { DaisySubmitRequest } from './generated/DaisySubmitRequest'
+import type { GradeImportMode } from './generated/GradeImportMode'
+import type { QuestionCount } from './generated/QuestionCount'
+import type { DsvStatus } from './generated/DsvStatus'
+import type { IExamFetch } from './generated/IExamFetch'
+import type { IExamFetchRequest } from './generated/IExamFetchRequest'
+import type { IExamPoints } from './generated/IExamPoints'
+import type { IExamQuiz } from './generated/IExamQuiz'
 import type { Exam } from './generated/Exam'
 import type { ExamSummary } from './generated/ExamSummary'
 import type { GradeChange } from './generated/GradeChange'
@@ -41,6 +58,23 @@ import type { WorkspaceInfo } from './generated/WorkspaceInfo'
 
 export type {
   AIGradeSuggestion,
+  CoverState,
+  CoverStatus,
+  DaisyGradeRow,
+  DaisyLink,
+  DaisyPreview,
+  DaisyAction,
+  DaisyCourse,
+  DaisySubmission,
+  DaisySubmitRequest,
+  GradeImportMode,
+  IExamFetchRequest,
+  IExamPoints,
+  QuestionCount,
+  DaisySitting,
+  DsvStatus,
+  IExamFetch,
+  IExamQuiz,
   Exam,
   ExamSummary,
   GradeChange,
@@ -161,6 +195,8 @@ export interface ScanMatch {
   covers: number | null
   needed: number
   matches: boolean
+  missing_ids: string[]
+  unexpected_ids: string[]
 }
 
 export interface DetectedColumns {
@@ -209,6 +245,8 @@ export interface CreateExam {
   output_columns: string[]
   name?: string
   course?: string
+  /** Daisy sitting to link the new exam to (from an iExam fetch). */
+  daisy_link?: DaisyLink | null
 }
 
 export interface ExamMeta {
@@ -501,6 +539,44 @@ export const api = {
     } satisfies ResultsPdfReq),
   resultsPdfJob: (name: string) =>
     req<PdfJob | null>('GET', `/api/exams/${enc(name)}/export/results-pdf`),
+  // Daisy front-page scan linked to the exam, validated id-by-id against the
+  // roster. GET never blocks: state is 'checking' while barcodes decode.
+  coverScan: (name: string) => req<CoverStatus>('GET', `/api/exams/${enc(name)}/cover-scan`),
+  setCoverScan: (name: string, scannedPdf: string | null) =>
+    req<CoverStatus>('PUT', `/api/exams/${enc(name)}/cover-scan`, { scanned_pdf: scannedPdf }),
+
+  // --- iExam/Daisy integration (read-only, via the dsv-bridge) ---
+  dsvStatus: () => req<DsvStatus>('GET', '/api/dsv/status'),
+  dsvSittings: (momenttillfId: number) =>
+    req<DaisySitting[]>('GET', `/api/dsv/sittings?momenttillf_id=${momenttillfId}`),
+  iexamQuizzes: (courseId: number) =>
+    req<IExamQuiz[]>('GET', `/api/dsv/iexam/courses/${courseId}/quizzes`),
+  // Download the quiz's grades + responses from iExam and combine them.
+  dsvCourses: (code: string, semester?: string) =>
+    req<DaisyCourse[]>(
+      'GET',
+      `/api/dsv/courses?code=${encodeURIComponent(code)}` +
+        (semester ? `&semester=${encodeURIComponent(semester)}` : ''),
+    ),
+  iexamFetch: (body: IExamFetchRequest) =>
+    req<IExamFetch>('POST', '/api/dsv/iexam/fetch', body),
+  daisyLink: (name: string) => req<DaisyLink | null>('GET', `/api/exams/${enc(name)}/daisy-link`),
+  setDaisyLink: (name: string, link: DaisyLink | null) =>
+    req<DaisyLink | null>('PUT', `/api/exams/${enc(name)}/daisy-link`, link),
+  // Fetch the linked sitting's scan from Daisy and link it as the cover scan.
+  daisyFetchScan: (name: string) =>
+    req<CoverStatus>('POST', `/api/exams/${enc(name)}/daisy/fetch-scan`),
+  daisyPreview: (name: string) =>
+    req<DaisyPreview>('GET', `/api/exams/${enc(name)}/daisy/preview`),
+  /** Pull points graded in iExam (three-way merge against iExam as last read). */
+  iexamPoints: (name: string) =>
+    req<IExamPoints>('POST', `/api/exams/${enc(name)}/iexam/points`),
+  /** WRITE to Daisy: refused by the backend unless every blocker is clear. */
+  daisySubmitGrades: (name: string, body: DaisySubmitRequest) =>
+    req<DaisySubmission>('POST', `/api/exams/${enc(name)}/daisy/submit-grades`, body),
+  /** WRITE to Daisy: refused by the backend unless every blocker is clear. */
+  daisyUploadPdf: (name: string, body: DaisySubmitRequest) =>
+    req<DaisySubmission>('POST', `/api/exams/${enc(name)}/daisy/upload-pdf`, body),
 }
 
 export function rowId(row: ExamRow, idColumns: string[]): string {

@@ -162,6 +162,7 @@ mod tests {
             cerebras_summary_model: "x".into(),
             bind_addr: "127.0.0.1:0".into(),
             renderer_url: String::new(),
+            dsv_bridge_url: String::new(),
         }
     }
 

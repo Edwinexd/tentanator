@@ -27,6 +27,11 @@ use crate::grade::validate_grade;
 use crate::sampling::{self, Algorithm};
 use crate::scheme::{self, GradeScheme, StudentResult};
 use crate::snapshot::{self, Merge};
+use crate::covers::{self, CoverState, CoverStatus};
+use crate::dsv::{
+    self, DaisyAction, DaisyLink, DaisyPreview, DaisySitting, DaisySubmission, DaisySubmitRequest,
+    DsvStatus, IExamFetch, IExamQuiz,
+};
 use crate::pdf_jobs::{self, PdfJob};
 use crate::{detect, global_bank, llm, moodle, scheme_text, second_pass, store, workspace, AppState};
 
@@ -113,6 +118,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/exams/{name}/second-pass/import", post(second_pass_import))
         .route("/api/exams/{name}/export/second-pass", post(export_second_pass))
         .route("/api/exams/{name}/scans", get(list_exam_scans))
+        .route("/api/exams/{name}/cover-scan", get(get_cover_scan).put(set_cover_scan))
+        .route("/api/exams/{name}/daisy-link", get(get_daisy_link).put(set_daisy_link))
+        .route("/api/exams/{name}/daisy/fetch-scan", post(daisy_fetch_scan))
+        .route("/api/exams/{name}/daisy/preview", get(daisy_preview))
+        .route("/api/exams/{name}/iexam/points", post(iexam_points))
+        .route("/api/exams/{name}/daisy/submit-grades", post(daisy_submit_grades))
+        .route("/api/exams/{name}/daisy/upload-pdf", post(daisy_upload_pdf))
+        .route("/api/dsv/status", get(dsv_status))
+        .route("/api/dsv/sittings", get(dsv_sittings))
+        .route("/api/dsv/iexam/courses/{course_id}/quizzes", get(dsv_iexam_quizzes))
+        .route("/api/dsv/iexam/fetch", post(dsv_iexam_fetch))
+        .route("/api/dsv/courses", get(dsv_courses))
         .route(
             "/api/exams/{name}/export/results-pdf",
             get(results_pdf_job).post(export_results_pdf),
@@ -144,6 +161,9 @@ struct CreateExam {
     name: Option<String>,
     #[serde(default)]
     course: Option<String>,
+    /// Daisy sitting to link the new exam to (from an iExam fetch).
+    #[serde(default)]
+    daisy_link: Option<DaisyLink>,
 }
 
 #[derive(Deserialize)]
@@ -360,12 +380,24 @@ async fn combine_moodle(
     State(s): State<AppState>,
     Json(req): Json<CombineMoodleReq>,
 ) -> AppResult<Json<CombineMoodleResp>> {
+    combine_files(&s.config, &req.grades_file, &req.responses_file, req.output_name.as_deref())
+        .map(Json)
+}
+
+/// Combine a grades + responses Moodle export pair (looked up in
+/// `exams_in_raw/`, then `exams/`) into one exam sheet in `exams/`.
+fn combine_files(
+    config: &Config,
+    grades_file: &str,
+    responses_file: &str,
+    output_name: Option<&str>,
+) -> AppResult<CombineMoodleResp> {
     let resolve = |name: &str| -> AppResult<std::path::PathBuf> {
         let base = std::path::Path::new(name)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(name);
-        for dir in [s.config.raw_dir(), s.config.exams_dir()] {
+        for dir in [config.raw_dir(), config.exams_dir()] {
             let p = dir.join(base);
             if p.exists() {
                 return Ok(p);
@@ -375,14 +407,14 @@ async fn combine_moodle(
             "file '{name}' not found in exams_in_raw/ or exams/"
         )))
     };
-    let grades = resolve(&req.grades_file)?;
-    let responses = resolve(&req.responses_file)?;
+    let grades = resolve(grades_file)?;
+    let responses = resolve(responses_file)?;
 
     let result = moodle::combine(&grades, &responses)?;
 
     // Output name: explicit, else derived from the grades filename (strip the
     // -grades marker), else "combined".
-    let stem = std::path::Path::new(&req.grades_file)
+    let stem = std::path::Path::new(grades_file)
         .file_stem()
         .and_then(|x| x.to_str())
         .unwrap_or("combined");
@@ -391,25 +423,20 @@ async fn combine_moodle(
         .replace("_grades", "")
         .replace("grades", "");
     let derived = derived.trim_matches(|c| c == '-' || c == '_' || c == ' ');
-    let base = req
-        .output_name
-        .as_deref()
+    let base = output_name
         .map(str::trim)
+        .map(|x| x.strip_suffix(".xlsx").or_else(|| x.strip_suffix(".XLSX")).unwrap_or(x))
         .filter(|x| !x.is_empty())
         .unwrap_or(if derived.is_empty() { "combined" } else { derived });
     let filename = format!("{}.xlsx", store::sanitize_name(base));
-    store::write_xlsx(
-        &s.config.exams_dir().join(&filename),
-        &result.headers,
-        &result.rows,
-    )?;
+    store::write_xlsx(&config.exams_dir().join(&filename), &result.headers, &result.rows)?;
 
-    Ok(Json(CombineMoodleResp {
+    Ok(CombineMoodleResp {
         filename,
         students: result.students,
         questions: result.questions,
         dropped_columns: result.dropped_columns,
-    }))
+    })
 }
 
 #[derive(Deserialize)]
@@ -699,6 +726,9 @@ async fn create_exam(
         // Every exam starts with a default grading session.
         store::create_session(&conn, &exam.name, DEFAULT_SESSION).await?;
         store::seed_prefilled_grades(&conn, &exam, &prefilled, &exam.output_columns).await?;
+        if let Some(link) = &req.daisy_link {
+            store::set_daisy_link(&conn, &exam.name, Some(link)).await?;
+        }
     }
     let conn = s.db().await;
     Ok(Json(store::load_exam(&conn, &exam.name).await?.unwrap_or(exam)))
@@ -1391,24 +1421,31 @@ struct ImportSummary {
 /// the conflicts to queue. With the export state column, a cell untouched in
 /// the sheet is never a conflict and one edited over an unmoved stored grade
 /// overwrites it; see `snapshot::merge`.
+type ImportPlan = (ImportSummary, Vec<(String, GradedItem)>, Vec<domain::GradeConflict>);
+
+/// Rows of an import sheet in the exams directory.
+fn import_rows(s: &AppState, req: &ImportReq) -> AppResult<Vec<HashMap<String, String>>> {
+    let ipath = store::resolve_exam_path(&s.config, &req.file)
+        .ok_or_else(|| AppError::NotFound(format!("import file '{}' not found", req.file)))?;
+    store::read_exam_data(&ipath)
+}
+
 async fn plan_grade_import(
     s: &AppState,
     conn: &turso::Connection,
     exam: &Exam,
     req: &ImportReq,
-) -> AppResult<(ImportSummary, Vec<(String, GradedItem)>, Vec<domain::GradeConflict>)> {
+    irows: &[HashMap<String, String>],
+) -> AppResult<ImportPlan> {
     let (roster, _) = exam_data(&s.config, exam)?;
     let roster_by_id: HashMap<String, &HashMap<String, String>> = roster
         .iter()
         .map(|r| (domain::row_id(r, &exam.id_columns), r))
         .collect();
-    let ipath = store::resolve_exam_path(&s.config, &req.file)
-        .ok_or_else(|| AppError::NotFound(format!("import file '{}' not found", req.file)))?;
-    let irows = store::read_exam_data(&ipath)?;
     let label = req.source();
 
     let mut summary = ImportSummary {
-        snapshot: snapshot::sheet_has_state(&irows, &exam.name),
+        snapshot: snapshot::sheet_has_state(irows, &exam.name),
         mappings: req.mappings.clone(),
         ..Default::default()
     };
@@ -1424,7 +1461,7 @@ async fn plan_grade_import(
 
     let mut writes = Vec::new();
     let mut conflicts = Vec::new();
-    for irow in &irows {
+    for irow in irows {
         let state = snapshot::RowState::of_row(irow, &exam.name);
         let id = if req.id_column.is_empty() {
             state.as_ref().map(|st| st.id.clone()).unwrap_or_default()
@@ -1510,7 +1547,8 @@ async fn import_preview(
     let exam = store::load_exam(&conn, &name)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("exam '{name}' not found")))?;
-    let (summary, _, _) = plan_grade_import(&s, &conn, &exam, &req).await?;
+    let irows = import_rows(&s, &req)?;
+    let (summary, _, _) = plan_grade_import(&s, &conn, &exam, &req, &irows).await?;
     Ok(Json(summary))
 }
 
@@ -1523,27 +1561,50 @@ async fn import_apply(
     let exam = store::load_exam(&conn, &name)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("exam '{name}' not found")))?;
+    let irows = import_rows(&s, &req)?;
+    let summary = apply_grade_import(&s, &conn, &exam, &req, &irows).await?.0;
+    Ok(Json(summary))
+}
+
+/// Plan and write an import in one transaction: a mid-loop failure rolls back
+/// rather than leaving a half-applied import. Conflicts are queued for review.
+async fn apply_grade_import(
+    s: &AppState,
+    conn: &turso::Connection,
+    exam: &Exam,
+    req: &ImportReq,
+    irows: &[HashMap<String, String>],
+) -> AppResult<ImportPlan> {
     let label = req.source();
-    // Plan and write in one transaction: a mid-loop failure rolls back rather
-    // than leaving a half-applied import.
-    let summary = store::transaction(&conn, async {
-        let (summary, writes, conflicts) = plan_grade_import(&s, &conn, &exam, &req).await?;
-        if summary.mappings.is_empty() {
+    let name = &exam.name;
+    store::transaction(conn, async {
+        let plan = plan_grade_import(s, conn, exam, req, irows).await?;
+        if plan.0.mappings.is_empty() {
             return Err(AppError::BadRequest(
                 "no columns mapped (the sheet has no tentanator state column)".into(),
             ));
         }
-        for (col, item) in &writes {
-            store::put_graded_item(&conn, &name, col, item, &label, "").await?;
-        }
-        for c in &conflicts {
-            store::add_conflict(&conn, &name, c).await?;
-        }
-        store::touch(&conn, &name).await?;
-        Ok::<_, AppError>(summary)
+        write_planned(conn, name, &label, &plan.1, &plan.2).await?;
+        Ok::<_, AppError>(plan)
     })
-    .await?;
-    Ok(Json(summary))
+    .await
+}
+
+/// Write planned grades and queue conflicts (inside the caller's transaction).
+async fn write_planned(
+    conn: &turso::Connection,
+    name: &str,
+    label: &str,
+    writes: &[(String, GradedItem)],
+    conflicts: &[domain::GradeConflict],
+) -> AppResult<()> {
+    for (col, item) in writes {
+        store::put_graded_item(conn, name, col, item, label, "").await?;
+    }
+    for c in conflicts {
+        store::add_conflict(conn, name, c).await?;
+    }
+    store::touch(conn, name).await
 }
 
 async fn export_daisy_route(
@@ -1558,6 +1619,13 @@ async fn export_daisy_route(
         .as_ref()
         .ok_or_else(|| AppError::BadRequest("no grade scheme configured".into()))?;
     let resp = compute_results(&exam, &rows, scheme);
+    // The sheet is for Daisy's grade import: never hand it out half-graded.
+    let incomplete = resp.total_students - resp.complete;
+    if incomplete > 0 {
+        return Err(AppError::Conflict(format!(
+            "{incomplete} student(s) still have questions that need grading"
+        )));
+    }
     let (filename, bytes) = store::build_daisy_xlsx(&exam, &resp.results)?;
     Ok(download(&filename, XLSX_MIME, bytes))
 }
@@ -1816,71 +1884,634 @@ async fn results_pdf_job(
 }
 
 /// A scanned PDF reported alongside whether it is eligible to supply cover
-/// pages for this exam: its decodable front-page count must equal the number
-/// of students. `covers` is None when the count could not be determined
-/// (renderer disabled or decode failure).
+/// pages for this exam: its decoded cover ids must equal the roster ids (equal
+/// counts alone do not qualify). `covers` is None when the ids could not be
+/// decoded (renderer disabled or decode failure).
 #[derive(Serialize)]
 struct ScanMatch {
     filename: String,
     covers: Option<usize>,
     needed: usize,
     matches: bool,
+    missing_ids: Vec<String>,
+    unexpected_ids: Vec<String>,
 }
 
-/// Ask the renderer how many cover pages (barcodes) it can decode from a scan.
-/// A first decode of a large scan (hundreds of pages) far outlasts the client's
-/// default timeout; the renderer caches it on disk, so this is paid once a file.
-const COVER_COUNT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-
-async fn scan_cover_count(http: &reqwest::Client, url: &str, filename: &str) -> Option<usize> {
-    let resp = http
-        .post(url)
-        .timeout(COVER_COUNT_TIMEOUT)
-        .json(&json!({ "scanned_pdf": filename }))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let v: Value = resp.json().await.ok()?;
-    v.get("count").and_then(Value::as_u64).map(|c| c as usize)
+/// Roster ids of an exam (one per student row), as the renderer keys covers.
+fn roster_ids(exam: &Exam, rows: &[HashMap<String, String>]) -> Vec<String> {
+    rows.iter().map(|r| domain::row_id(r, &exam.id_columns)).collect()
 }
 
-/// List scanned PDFs with their decodable front-page count, flagging only the
-/// ones that match this exam's student count as eligible for cover pages.
+/// List scanned PDFs with their decoded cover ids compared against this
+/// exam's roster, flagging only exact matches as eligible for cover pages.
+/// Waits for any decode not yet cached (slow on a first pass).
 async fn list_exam_scans(
     State(s): State<AppState>,
     Path(name): Path<String>,
 ) -> AppResult<Json<Vec<ScanMatch>>> {
     let exam = load_exam_or_404(&s, &name).await?;
     let (rows, _) = exam_data(&s.config, &exam)?;
-    let needed = rows.len();
+    let roster = roster_ids(&exam, &rows);
+    let needed = roster.len();
     let scans = store::list_pdf_files(&s.config);
 
-    // Counting covers needs the renderer (barcode decode). Without it we can't
-    // verify a match, so report unknown counts and flag nothing as eligible.
-    if s.config.renderer_url.is_empty() {
-        return Ok(Json(
-            scans
-                .into_iter()
-                .map(|filename| ScanMatch { filename, covers: None, needed, matches: false })
-                .collect(),
-        ));
-    }
-
-    let url = format!("{}/covers", s.config.renderer_url.trim_end_matches('/'));
     let results = futures::future::join_all(scans.into_iter().map(|filename| {
-        let http = s.http.clone();
-        let url = url.clone();
+        let s = s.clone();
+        let (roster, name) = (&roster, &name);
         async move {
-            let covers = scan_cover_count(&http, &url, &filename).await;
-            let matches = needed > 0 && covers == Some(needed);
-            ScanMatch { filename, covers, needed, matches }
+            let path = store::resolve_scan_path(&s.config, &filename)
+                .filter(|_| !s.config.renderer_url.is_empty());
+            let mut ids = None;
+            if let Some(path) = path {
+                let fut =
+                    covers::check(&s.cover_checks, &s.http, &s.config.renderer_url, &filename, &path)
+                        .await;
+                let _ = fut.clone().await;
+                ids = covers::peek(&s.cover_checks, &filename, &path, &fut).await.and_then(Result::ok);
+            }
+            let Some(ids) = ids else {
+                return ScanMatch {
+                    filename,
+                    covers: None,
+                    needed,
+                    matches: false,
+                    missing_ids: Vec::new(),
+                    unexpected_ids: Vec::new(),
+                };
+            };
+            let st = covers::evaluate(name, &filename, roster, &ids);
+            ScanMatch {
+                filename,
+                covers: st.cover_count.map(|c| c as usize),
+                needed,
+                matches: st.state == covers::CoverState::Ready,
+                missing_ids: st.missing_ids,
+                unexpected_ids: st.unexpected_ids,
+            }
         }
     }))
     .await;
     Ok(Json(results))
+}
+
+/// Validation status of the exam's linked front-page scan. Never blocks on a
+/// decode: while one runs the state is `checking` and clients poll.
+async fn cover_status(s: &AppState, exam: &Exam) -> AppResult<CoverStatus> {
+    let (rows, _) = exam_data(&s.config, exam)?;
+    let roster = roster_ids(exam, &rows);
+    let linked = {
+        let conn = s.db().await;
+        store::get_cover_scan(&conn, &exam.name).await?
+    };
+    let Some(scan) = linked else {
+        return Ok(covers::pending(&exam.name, CoverState::Missing, None, &roster, None));
+    };
+    let Some(path) = store::resolve_scan_path(&s.config, &scan) else {
+        return Ok(covers::pending(
+            &exam.name,
+            CoverState::Missing,
+            Some(&scan),
+            &roster,
+            Some(format!("linked scan '{scan}' is no longer on disk")),
+        ));
+    };
+    if s.config.renderer_url.is_empty() {
+        return Ok(covers::pending(
+            &exam.name,
+            CoverState::Unavailable,
+            Some(&scan),
+            &roster,
+            Some("results renderer is not configured; cover ids cannot be decoded".into()),
+        ));
+    }
+    let fut = covers::check(&s.cover_checks, &s.http, &s.config.renderer_url, &scan, &path).await;
+    let Some(decoded) = covers::peek(&s.cover_checks, &scan, &path, &fut).await else {
+        return Ok(covers::pending(&exam.name, CoverState::Checking, Some(&scan), &roster, None));
+    };
+    Ok(decoded.map_or_else(
+        |e| covers::pending(&exam.name, CoverState::Unavailable, Some(&scan), &roster, Some(e)),
+        |ids| covers::evaluate(&exam.name, &scan, &roster, &ids),
+    ))
+}
+
+async fn get_cover_scan(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<CoverStatus>> {
+    let exam = load_exam_or_404(&s, &name).await?;
+    Ok(Json(cover_status(&s, &exam).await?))
+}
+
+#[derive(Deserialize)]
+struct SetCoverScanReq {
+    scanned_pdf: Option<String>,
+}
+
+/// Link (or with `null`, unlink) the exam's front-page scan and start
+/// validating it. Returns the new status (usually `checking` at first).
+async fn set_cover_scan(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<SetCoverScanReq>,
+) -> AppResult<Json<CoverStatus>> {
+    let exam = load_exam_or_404(&s, &name).await?;
+    let scan = req.scanned_pdf.filter(|f| !f.trim().is_empty());
+    if let Some(f) = &scan {
+        if store::resolve_scan_path(&s.config, f).is_none() {
+            return Err(AppError::NotFound(format!("scanned PDF '{f}' not found")));
+        }
+    }
+    {
+        let conn = s.db().await;
+        store::set_cover_scan(&conn, &name, scan.as_deref()).await?;
+    }
+    Ok(Json(cover_status(&s, &exam).await?))
+}
+
+// --- iExam/Daisy integration (dsv-bridge; read-only) --------------------------
+
+async fn dsv_status(State(s): State<AppState>) -> Json<DsvStatus> {
+    Json(dsv::status(&s.http, &s.config.dsv_bridge_url).await)
+}
+
+#[derive(Deserialize)]
+struct SittingsQuery {
+    momenttillf_id: u32,
+}
+
+/// Examination sittings of a Daisy course offering (read from Daisy).
+async fn dsv_sittings(
+    State(s): State<AppState>,
+    Query(q): Query<SittingsQuery>,
+) -> AppResult<Json<Vec<DaisySitting>>> {
+    let query = [("momenttillf_id", q.momenttillf_id.to_string())];
+    Ok(Json(dsv::get(&s.http, &s.config.dsv_bridge_url, "/daisy/sittings", &query).await?))
+}
+
+/// Quiz activities of an iExam course (read from iExam).
+async fn dsv_iexam_quizzes(
+    State(s): State<AppState>,
+    Path(course_id): Path<u32>,
+) -> AppResult<Json<Vec<IExamQuiz>>> {
+    let path = format!("/iexam/courses/{course_id}/quizzes");
+    Ok(Json(dsv::get(&s.http, &s.config.dsv_bridge_url, &path, &[]).await?))
+}
+
+#[derive(Deserialize)]
+struct CoursesQuery {
+    #[serde(default)]
+    semester: Option<String>,
+    code: String,
+}
+
+/// Daisy course offerings of a semester (default: the current one) whose code
+/// matches.
+async fn dsv_courses(
+    State(s): State<AppState>,
+    Query(q): Query<CoursesQuery>,
+) -> AppResult<Json<Vec<dsv::DaisyCourse>>> {
+    let semester = q
+        .semester
+        .filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| dsv::current_semester(chrono::Local::now().date_naive()));
+    let query = [("semester", semester), ("code", q.code)];
+    Ok(Json(dsv::get(&s.http, &s.config.dsv_bridge_url, "/daisy/courses", &query).await?))
+}
+
+/// Download a quiz's grades + responses reports from iExam (into
+/// `exams_in_raw/`) and combine them into an exam sheet in `exams/`, the same
+/// as uploading both Moodle files and running the combine. Given the Daisy
+/// course and sitting, the sheet is named after the sitting and the exam's
+/// name, course and Daisy link are suggested for creating it.
+async fn dsv_iexam_fetch(
+    State(s): State<AppState>,
+    Json(req): Json<dsv::IExamFetchRequest>,
+) -> AppResult<Json<IExamFetch>> {
+    let names = req
+        .course
+        .as_ref()
+        .zip(req.sitting.as_ref())
+        .and_then(|(c, st)| dsv::sitting_names(&c.code, &c.semester, &st.title));
+    let output = req.output_name.clone().or_else(|| names.as_ref().map(|n| n.1.clone()));
+    let f = fetch_reports(&s, req.cmid).await?;
+    let c = combine_files(&s.config, &f.grades_file, &f.responses_file, output.as_deref())?;
+    Ok(Json(IExamFetch {
+        grades_file: f.grades_file,
+        responses_file: f.responses_file,
+        filename: c.filename,
+        students: c.students as u32,
+        questions: c.questions as u32,
+        dropped_columns: c.dropped_columns,
+        suggested_name: names.map(|n| n.0),
+        course: req.course.as_ref().map(|c| c.code.clone()),
+        link: req.sitting.as_ref().map(|st| DaisyLink {
+            momenttillf_id: st.momenttillf_id,
+            examtillf_id: st.examtillf_id,
+            iexam_course_id: st.iexam_course_id,
+        }),
+    }))
+}
+
+async fn fetch_reports(s: &AppState, cmid: u32) -> AppResult<dsv::FetchedReports> {
+    dsv::post(&s.http, &s.config.dsv_bridge_url, "/iexam/reports", &json!({ "cmid": cmid })).await
+}
+
+/// Pull the points graded in iExam since the exam was created (e.g. a
+/// colleague grading their questions there): a three-way merge per cell with
+/// iExam as last read as the base (the exam's own sheet until the first pull).
+/// Changed in iExam and untouched here is taken (an answer that needed grading
+/// and is still ungraded here gets the points); changed on both sides
+/// differently becomes an import conflict, so nothing done here is overwritten.
+async fn iexam_points(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<dsv::IExamPoints>> {
+    let exam = load_exam_or_404(&s, &name).await?;
+    let [id_column] = exam.id_columns.as_slice() else {
+        return Err(AppError::BadRequest(
+            "matching iExam rows needs an exam with exactly one ID column".into(),
+        ));
+    };
+    let link = require_daisy_link(&s, &name).await?;
+    let course = link.iexam_course_id.ok_or_else(|| {
+        AppError::BadRequest("the linked Daisy sitting has no iExam course".into())
+    })?;
+    let path = format!("/iexam/courses/{course}/quizzes");
+    let quizzes: Vec<IExamQuiz> = dsv::get(&s.http, &s.config.dsv_bridge_url, &path, &[]).await?;
+    let [quiz] = quizzes.as_slice() else {
+        return Err(AppError::BadRequest(format!(
+            "iExam course {course} has {} quizzes; expected exactly one",
+            quizzes.len()
+        )));
+    };
+    let f = fetch_reports(&s, quiz.cmid).await?;
+    let raw = |n: &str| s.config.raw_dir().join(n);
+    let combined = moodle::combine(&raw(&f.grades_file), &raw(&f.responses_file))?;
+    let at = store::now_iso();
+    let dir = s.config.raw_dir().join("iexam_points");
+    std::fs::create_dir_all(&dir)?;
+    let file = format!(
+        "{}_{}.xlsx",
+        store::sanitize_name(&name),
+        chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+    );
+    store::write_xlsx(&dir.join(&file), &combined.headers, &combined.rows)?;
+    let irows = store::read_exam_data(&dir.join(&file))?;
+
+    let (roster, _) = exam_data(&s.config, &exam)?;
+    let exam = seed_and_reload(&s, &exam, &roster).await?;
+    let sheet: HashMap<String, &HashMap<String, String>> =
+        roster.iter().map(|r| (domain::row_id(r, &exam.id_columns), r)).collect();
+    let cols: Vec<&String> = exam
+        .output_columns
+        .iter()
+        .filter(|c| irows.first().is_some_and(|h| h.contains_key(*c)))
+        .collect();
+    if cols.is_empty() {
+        return Err(AppError::BadRequest("the iExam sheet has none of this exam's columns".into()));
+    }
+    let label = "imported:iExam";
+    let conn = s.db().await;
+    let (writes, conflicts) = store::transaction(&conn, async {
+        let reads = store::get_iexam_reads(&conn, &name).await?;
+        let mut writes = Vec::new();
+        let mut conflicts = Vec::new();
+        for irow in &irows {
+            let id = irow.get(id_column).cloned().unwrap_or_default();
+            let Some(student) = sheet.get(&id) else { continue };
+            for col in &cols {
+                let incoming = dsv::points_value(irow.get(*col).map_or("", String::as_str));
+                let key = ((*col).clone(), id.clone());
+                let base = reads.get(&key).cloned().unwrap_or_else(|| {
+                    dsv::points_value(student.get(*col).map_or("", String::as_str))
+                });
+                if incoming != base {
+                    store::set_iexam_read(&conn, &name, col, &id, &incoming).await?;
+                }
+                if incoming.is_empty() {
+                    continue;
+                }
+                let existing = store::get_graded(&conn, &name, col, &id).await?;
+                let current = existing.as_ref().map_or("", |(g, _)| g.as_str());
+                let decision = snapshot::merge(Some(&base), current, &incoming);
+                if decision == Merge::Same {
+                    continue;
+                }
+                let input_text = exam
+                    .questions
+                    .get(*col)
+                    .and_then(|q| student.get(&q.input_column))
+                    .cloned()
+                    .unwrap_or_default();
+                if decision == Merge::Conflict {
+                    let (existing_grade, existing_source) = existing.unwrap_or_default();
+                    conflicts.push(domain::GradeConflict {
+                        output_col: (*col).clone(),
+                        row_id: id.clone(),
+                        existing_grade,
+                        existing_source,
+                        incoming_grade: incoming,
+                        incoming_source: label.into(),
+                        input_text,
+                        timestamp: at.clone(),
+                    });
+                } else {
+                    let item =
+                        GradedItem { row_id: id.clone(), input_text, grade: incoming, timestamp: at.clone() };
+                    writes.push(((*col).clone(), item));
+                }
+            }
+        }
+        write_planned(&conn, &name, label, &writes, &conflicts).await?;
+        store::set_iexam_pull(&conn, &name, &at).await?;
+        Ok::<_, AppError>((writes, conflicts))
+    })
+    .await?;
+    let exam = store::load_exam(&conn, &name)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("exam '{name}' not found")))?;
+    drop(conn);
+    let pulled = exam
+        .output_columns
+        .iter()
+        .filter_map(|c| {
+            let n = writes.iter().filter(|(col, _)| col == c).count();
+            (n > 0).then(|| dsv::QuestionCount { label: c.clone(), students: n as u32 })
+        })
+        .collect();
+    Ok(Json(dsv::IExamPoints {
+        file,
+        at,
+        pulled,
+        conflicts: conflicts.len() as u32,
+        still_ungraded: ungraded_questions(&exam, &roster),
+    }))
+}
+
+async fn get_daisy_link(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<Option<DaisyLink>>> {
+    load_exam_or_404(&s, &name).await?;
+    let conn = s.db().await;
+    Ok(Json(store::get_daisy_link(&conn, &name).await?))
+}
+
+/// Link the exam to a Daisy sitting (or with `null`, unlink it).
+async fn set_daisy_link(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(link): Json<Option<DaisyLink>>,
+) -> AppResult<Json<Option<DaisyLink>>> {
+    load_exam_or_404(&s, &name).await?;
+    let conn = s.db().await;
+    store::set_daisy_link(&conn, &name, link.as_ref()).await?;
+    Ok(Json(store::get_daisy_link(&conn, &name).await?))
+}
+
+async fn require_daisy_link(s: &AppState, name: &str) -> AppResult<DaisyLink> {
+    let conn = s.db().await;
+    store::get_daisy_link(&conn, name)
+        .await?
+        .ok_or_else(|| AppError::BadRequest("link a Daisy sitting to this exam first".into()))
+}
+
+/// Download the linked sitting's scanned exams PDF from Daisy into `scans/`
+/// and link it as the exam's front-page scan, which starts its validation.
+/// Daisy builds the PDF on request, so this always gets the current scan.
+async fn daisy_fetch_scan(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<CoverStatus>> {
+    let exam = load_exam_or_404(&s, &name).await?;
+    let link = require_daisy_link(&s, &name).await?;
+    let filename = format!("daisy-{}-{}.pdf", link.examtillf_id, store::sanitize_name(&name));
+    #[derive(Deserialize)]
+    struct Saved {
+        filename: String,
+    }
+    let saved: Saved = dsv::post(
+        &s.http,
+        &s.config.dsv_bridge_url,
+        "/daisy/scan",
+        &json!({
+            "examtillf_id": link.examtillf_id,
+            "momenttillf_id": link.momenttillf_id,
+            "filename": filename,
+        }),
+    )
+    .await?;
+    {
+        let conn = s.db().await;
+        store::set_cover_scan(&conn, &name, Some(&saved.filename)).await?;
+    }
+    Ok(Json(cover_status(&s, &exam).await?))
+}
+
+/// Questions some students still have no grade for, with how many.
+fn ungraded_questions(
+    exam: &Exam,
+    rows: &[HashMap<String, String>],
+) -> Vec<dsv::QuestionCount> {
+    let ids: Vec<String> = rows.iter().map(|r| domain::row_id(r, &exam.id_columns)).collect();
+    exam.configured_questions()
+        .filter_map(|(col, q)| {
+            let n = ids.iter().filter(|id| q.points_for(id).is_none()).count();
+            (n > 0).then(|| dsv::QuestionCount { label: col.clone(), students: n as u32 })
+        })
+        .collect()
+}
+
+/// Everything a Daisy submission decision rests on, recomputed from scratch:
+/// the preview both clients show and the gate every submit passes.
+struct DaisyState {
+    preview: DaisyPreview,
+    exam: Exam,
+    results: Vec<StudentResult>,
+}
+
+async fn daisy_state(s: &AppState, name: &str) -> AppResult<DaisyState> {
+    let exam = load_exam_or_404(s, name).await?;
+    let (rows, _) = exam_data(&s.config, &exam)?;
+    let exam = seed_and_reload(s, &exam, &rows).await?;
+    let (link, linked_scan, conflicts, submissions, last_iexam_pull) = {
+        let conn = s.db().await;
+        (
+            store::get_daisy_link(&conn, name).await?,
+            store::get_cover_scan(&conn, name).await?,
+            store::count_conflicts(&conn, name).await?,
+            store::list_daisy_submissions(&conn, name).await?,
+            store::get_iexam_pull(&conn, name).await?,
+        )
+    };
+    let results = exam
+        .scheme
+        .as_ref()
+        .map(|sc| compute_results(&exam, &rows, sc).results)
+        .unwrap_or_default();
+    let grade_rows = store::daisy_rows(&results);
+    let ungraded = ungraded_questions(&exam, &rows);
+    let incomplete = results.iter().filter(|r| !r.complete).count();
+    let cover = cover_status(s, &exam).await?.state;
+    let blockers = dsv::preview_blockers(&dsv::SubmitFacts {
+        link: link.as_ref(),
+        has_scheme: exam.scheme.is_some(),
+        rows: &grade_rows,
+        incomplete_students: incomplete,
+        ungraded: &ungraded,
+        unresolved_conflicts: conflicts,
+        cover,
+    });
+    // Only a render this backend run finished is trusted for upload: its job
+    // records the covers it used and when it started.
+    let job = pdf_jobs::get(&s.pdf_jobs, name).await;
+    let done = job.as_ref().filter(|j| j.status == pdf_jobs::PdfJobStatus::Done);
+    let pdf_blockers = dsv::pdf_blockers(&dsv::PdfFacts {
+        job_done: done.is_some(),
+        filename: done.and_then(|j| j.filename.as_deref()),
+        scanned_pdf: done.and_then(|j| j.scanned_pdf.as_deref()),
+        linked_scan: linked_scan.as_deref(),
+        covers_missing: done.map_or(0, |j| j.covers_missing.len()),
+        students: done.and_then(|j| j.students),
+        roster: rows.len(),
+        current: done.is_some_and(|j| j.started_at >= exam.last_updated),
+    });
+    let on_disk = format!("{name}_results.pdf");
+    let results_pdf = done
+        .and_then(|j| j.filename.clone())
+        .or_else(|| s.config.graded_dir().join(&on_disk).is_file().then_some(on_disk));
+    let pdf_key = done
+        .map(|j| format!("{}@{}", j.filename.clone().unwrap_or_default(), j.started_at))
+        .unwrap_or_default();
+    let fingerprint = dsv::fingerprint(link.as_ref(), &grade_rows, &pdf_key);
+    let preview = DaisyPreview {
+        link,
+        id_column: "PERSONID".into(),
+        rows: grade_rows,
+        incomplete_students: incomplete as u32,
+        ungraded,
+        cover_state: cover,
+        results_pdf,
+        can_submit_grades: blockers.is_empty(),
+        can_upload_pdf: blockers.is_empty() && pdf_blockers.is_empty(),
+        blockers,
+        pdf_blockers,
+        fingerprint,
+        submissions,
+        last_iexam_pull,
+    };
+    Ok(DaisyState { preview, exam, results })
+}
+
+/// What a Daisy submission of this exam would contain and what blocks it.
+/// Read-only: nothing is sent to Daisy.
+async fn daisy_preview(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> AppResult<Json<DaisyPreview>> {
+    Ok(Json(daisy_state(&s, &name).await?.preview))
+}
+
+async fn daisy_submit_grades(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<DaisySubmitRequest>,
+) -> AppResult<Json<DaisySubmission>> {
+    daisy_submit(&s, &name, DaisyAction::Grades, req).await.map(Json)
+}
+
+async fn daisy_upload_pdf(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<DaisySubmitRequest>,
+) -> AppResult<Json<DaisySubmission>> {
+    daisy_submit(&s, &name, DaisyAction::GradedPdf, req).await.map(Json)
+}
+
+/// WRITE to Daisy, only past every gate: no other submission running, every
+/// blocker clear (recomputed here, so no client can skip one: nothing goes out
+/// while any question still needs grading), and the caller reviewed exactly
+/// this state (`fingerprint`). Every attempt is logged, failures included.
+async fn daisy_submit(
+    s: &AppState,
+    name: &str,
+    action: DaisyAction,
+    req: DaisySubmitRequest,
+) -> AppResult<DaisySubmission> {
+    let _running = s
+        .daisy_submit
+        .try_lock()
+        .map_err(|_| AppError::Conflict("another Daisy submission is running".into()))?;
+    let st = daisy_state(s, name).await?;
+    let p = &st.preview;
+    let mut blockers = p.blockers.clone();
+    if action == DaisyAction::GradedPdf {
+        blockers.extend(p.pdf_blockers.iter().cloned());
+    }
+    if !blockers.is_empty() {
+        return Err(AppError::Conflict(format!("not submitted: {}", blockers.join("; "))));
+    }
+    if req.fingerprint != p.fingerprint {
+        return Err(AppError::Conflict(
+            "not submitted: the exam changed since this preview; review it again".into(),
+        ));
+    }
+    let link = p.link.clone().ok_or_else(|| AppError::Conflict("no Daisy sitting".into()))?;
+    let mode = (action == DaisyAction::Grades)
+        .then(|| req.mode.ok_or_else(|| AppError::BadRequest("choose an import mode".into())))
+        .transpose()?;
+    // Bridge paths are relative to the shared data dir.
+    let (file, path, endpoint) = if action == DaisyAction::Grades {
+        let (_, bytes) = store::build_daisy_xlsx(&st.exam, &st.results)?;
+        let dir = s.config.graded_dir().join("daisy_submissions");
+        std::fs::create_dir_all(&dir)?;
+        // Millisecond stamp: every attempt keeps its own file for the audit log.
+        let file = format!(
+            "{}_{}_{}.xlsx",
+            store::sanitize_name(name),
+            link.examtillf_id,
+            chrono::Local::now().format("%Y%m%d_%H%M%S_%3f")
+        );
+        std::fs::write(dir.join(&file), bytes)?;
+        let file = format!("daisy_submissions/{file}");
+        (file.clone(), format!("graded_exams/{file}"), "/daisy/import-grades")
+    } else {
+        let file = p.results_pdf.clone().unwrap_or_default();
+        (file.clone(), format!("graded_exams/{file}"), "/daisy/upload-graded")
+    };
+    #[derive(Deserialize)]
+    struct Sent {
+        status_code: u16,
+    }
+    let sent: AppResult<Sent> = dsv::post(
+        &s.http,
+        &s.config.dsv_bridge_url,
+        endpoint,
+        &json!({
+            "examtillf_id": link.examtillf_id,
+            "momenttillf_id": link.momenttillf_id,
+            "path": path,
+            "mode": mode,
+            "id_column": p.id_column,
+        }),
+    )
+    .await;
+    let record = DaisySubmission {
+        at: store::now_iso(),
+        action,
+        examtillf_id: link.examtillf_id,
+        mode,
+        students: p.rows.len() as u32,
+        file,
+        status_code: sent.as_ref().ok().map(|r| r.status_code),
+        error: sent.as_ref().err().map(ToString::to_string),
+    };
+    {
+        let conn = s.db().await;
+        store::log_daisy_submission(&conn, name, &record).await?;
+    }
+    sent?;
+    Ok(record)
 }
 
 async fn get_conflicts(
